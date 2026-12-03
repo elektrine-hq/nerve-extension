@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en" class="full-page">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Elektrine Nerve Settings</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="full-page">
+    <main class="app-shell">
+      <section class="hero">
+        <svg class="mark" viewBox="0 0 72 66" fill="currentColor" aria-hidden="true"><path d="M15.872 0V38.784L55.168 21.248V0H71.168V31.616L31.744 49.152H71.168V65.152H0V0H15.872Z"/></svg>
+        <div>
+          <h1>Nerve settings</h1>
+          <p>Sign in from the toolbar button, or below with a passkey on the website.</p>
+        </div>
+      </section>
+
+      <div id="statusMessage" class="feedback hidden" role="status" aria-live="polite"></div>
+
+      <section class="panel">
+        <h2>Server</h2>
+        <p>Use the base URL for the Elektrine server this browser should connect to.</p>
+        <div class="options-grid">
+          <div class="field">
+            <label for="serverUrl">Server URL</label>
+            <input
+              id="serverUrl"
+              type="url"
+              placeholder="https://your-elektrine.example or http://localhost:4000"
+              required
+            />
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Account connection</h2>
+        <p>Open Elektrine, sign in there if needed, then approve this browser extension.</p>
+        <div class="actions">
+          <button id="connectButton" class="button" type="button">Sign in on website</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Passkeys</h2>
+        <p>Save passkeys to Nerve when a site creates one, and sign in with them. Turn this off to leave passkeys to your browser.</p>
+        <label class="toggle" for="passkeysEnabled">
+          <span>Save and use passkeys</span>
+          <input id="passkeysEnabled" type="checkbox" />
+        </label>
+      </section>
+
+      <section class="panel">
+        <h2>Vault timeout</h2>
+        <p>Lock Nerve after this long without using it. Closing the browser always locks it.</p>
+        <div class="options-grid">
+          <div class="field">
+            <label for="vaultTimeout">Lock after</label>
+            <select id="vaultTimeout"></select>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" id="data">
+        <h2>Import</h2>
+        <p>Bring logins, cards, identities, and notes from Bitwarden (unencrypted .json or .csv), Chrome, Brave, Edge, Firefox, 1Password, or LastPass (.csv). Unlock Nerve from the toolbar first.</p>
+        <div class="field">
+          <label for="importFile">Export file</label>
+          <input id="importFile" type="file" accept=".json,.csv,application/json,text/csv" />
+        </div>
+        <p id="importSummary" class="help hidden"></p>
+        <div class="actions">
+          <button id="importButton" class="button" type="button" disabled>Import</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Export</h2>
+        <p>The encrypted backup can only be restored to Elektrine. The CSV is readable by anyone who opens it, so delete it once you've moved your passwords.</p>
+        <div class="actions">
+          <button id="exportBackupButton" class="button secondary" type="button">Encrypted backup (.json)</button>
+          <button id="exportCsvButton" class="button secondary" type="button">Unencrypted CSV</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Connection</h2>
+        <p id="connectionSummary">Not signed in on this browser yet.</p>
+        <div class="actions">
+          <button id="testButton" class="button secondary" type="button">Test connection</button>
+          <button id="signOutButton" class="button ghost" type="button">Sign out</button>
+          <button id="lockButton" class="button ghost" type="button">Lock now</button>
+        </div>
+      </section>
+
+    </main>
+
+    <script type="module" src="options.js"></script>
+    <script type="module" src="options_data.js"></script>
+  </body>
+</html>

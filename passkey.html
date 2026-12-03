@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en" class="full-page">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Elektrine Passkey</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="full-page">
+    <main class="app-shell">
+      <section class="launcher">
+        <h1 id="title">Loading…</h1>
+        <p id="summary"></p>
+
+        <div id="feedback" class="feedback hidden launcher-feedback" role="status" aria-live="polite"></div>
+
+        <form id="unlockForm" class="passkey-unlock hidden">
+          <div class="field">
+            <label for="passphrase">Account password</label>
+            <input id="passphrase" type="password" autocomplete="current-password" />
+          </div>
+          <div class="actions">
+            <button id="unlockButton" class="button" type="submit">Unlock</button>
+          </div>
+        </form>
+
+        <div id="choices" class="passkey-choices" role="radiogroup"></div>
+
+        <div class="passkey-actions">
+          <button id="saveButton" class="button hidden" type="button">Save passkey</button>
+          <button id="fallbackButton" class="button secondary" type="button">Use browser instead</button>
+          <button id="cancelButton" class="button ghost" type="button">Cancel</button>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="passkey.js"></script>
+  </body>
+</html>
