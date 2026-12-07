@@ -879,7 +879,7 @@ html:not([data-theme="light"]) .topbar {
   width: 32px;
   height: 32px;
   flex: none;
-  border-radius: 999px;
+  border-radius: 9999px;
   background: var(--bg-muted);
   color: var(--text);
   font-size: 14px;
@@ -1570,7 +1570,7 @@ button.settings-row.danger {
   width: 28px;
   height: 28px;
   border: 2px solid var(--line);
-  border-radius: 999px;
+  border-radius: 9999px;
   color: var(--muted);
   font-family: var(--mono);
   font-size: 12px;
