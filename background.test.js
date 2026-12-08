@@ -18,6 +18,9 @@ import {
   sealItem
 } from "./lib/vault.js"
 import { decryptValue } from "./lib/crypto.js"
+import { canonicalContinuityPayload } from "./lib/continuity.js"
+import { keygen as mlDsaKeygen, sign as mlDsaSign } from "./lib/ml_dsa65.js"
+import { ed25519 } from "./lib/vendor/noble-curves/ed25519.js"
 
 const localValues = {}
 const sessionValues = {}
@@ -1882,4 +1885,102 @@ test("background guards official trailing-dot & subdomain origins, reschedules e
     globalThis.chrome.runtime.id = prevRuntimeId
     globalThis.chrome.runtime.onMessage = prevOnMessage
   }
+})
+
+test("background handles continuity:status and continuity:check-failover with TOFU pinning and failover banner state", async () => {
+  resetState()
+  const edKp = ed25519.keygen()
+  const pqKp = mlDsaKeygen()
+  const onion = "elekhj7afj4qnrr4yd3bkzslsyo5jgfxw3orgjkhlcxifueodybyiiad.onion"
+  const spki = "c".repeat(64)
+
+  const signManifest = (seq, signerEd, signerPq = null) => {
+    const nowIso = new Date(Date.now() - 60_000).toISOString().replace(/\.\d{3}Z$/, "Z")
+    const expIso = new Date(Date.now() + 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z")
+    const base = {
+      version: "elektrine-continuity-manifest-v1",
+      sequence: seq,
+      issued_at: nowIso,
+      expires_at: expIso,
+      primary_domain: "elektrine.com",
+      backup_domains: ["elektrine.org"],
+      onion_hosts: [onion],
+      i2p_hosts: [],
+      pinned_edge_ips: [
+        {
+          ip: "198.51.100.42",
+          site: "edge-bg1",
+          tls_spki_sha256: spki,
+          sev_snp_attested: true,
+          measured_boot_uki: true
+        }
+      ],
+      dnssec_ds_pins: [],
+      mirrors: { github: "https://github.com/elektrine-hq", ipfs: null, nostr: null }
+    }
+    const payload = canonicalContinuityPayload(base)
+    const signed = {
+      ...base,
+      signed_by: bytesToBase64(signerEd.publicKey),
+      ed25519_sig: bytesToBase64(ed25519.sign(payload, signerEd.secretKey))
+    }
+    if (signerPq) {
+      signed.pq_signed_by = bytesToBase64(signerPq.publicKey)
+      signed.mldsa65_sig = bytesToBase64(mlDsaSign(payload, signerPq.secretKey))
+    }
+    return signed
+  }
+
+  localValues.serverUrl = "https://elektrine.com"
+  let served = signManifest(2, edKp, pqKp)
+
+  globalThis.fetch = async (url) => {
+    if (new URL(url).pathname === "/.well-known/elektrine-continuity.json") {
+      return { ok: true, status: 200, text: async () => JSON.stringify(served) }
+    }
+    return { ok: false, status: 404, text: async () => "{}" }
+  }
+
+  const verified = await sendBgMessage(
+    {
+      type: "continuity:check-failover",
+      allowOnion: true,
+      trustedEd25519Keys: [bytesToBase64(edKp.publicKey)],
+      trustedPqKeys: [bytesToBase64(pqKp.publicKey)]
+    },
+    extSender
+  )
+  assert.equal(verified.ok, true)
+  assert.equal(verified.status, "verified")
+  assert.equal(verified.sequence, 2)
+  assert.equal(verified.pqVerified, true)
+  assert.equal(verified.failoverActive, false)
+
+  const cachedStatus = await sendBgMessage({ type: "continuity:status" }, extSender)
+  assert.equal(cachedStatus.ok, true)
+  assert.equal(cachedStatus.status, "verified")
+  assert.equal(cachedStatus.sequence, 2)
+
+  // Simulate registrar hijack with untrusted key -> failover banner activates with pinned mirrors
+  const attackerEd = ed25519.keygen()
+  served = signManifest(99, attackerEd, null)
+
+  const hijackCheck = await sendBgMessage(
+    {
+      type: "continuity:check-failover",
+      allowOnion: true,
+      trustedEd25519Keys: [bytesToBase64(edKp.publicKey)],
+      trustedPqKeys: [bytesToBase64(pqKp.publicKey)]
+    },
+    extSender
+  )
+  assert.equal(hijackCheck.ok, true)
+  assert.equal(hijackCheck.status, "failed")
+  assert.equal(hijackCheck.reason, "untrusted_signer")
+  assert.equal(hijackCheck.failoverActive, true)
+  assert.equal(hijackCheck.failoverBanner.active, true)
+  assert.equal(hijackCheck.failoverBanner.recommendedOrigin, "https://elektrine.org")
+  assert.equal(hijackCheck.failoverOrigins[1].origin, `http://${onion}`)
+  assert.equal(hijackCheck.failoverOrigins[2].origin, "https://198.51.100.42")
+  assert.equal(hijackCheck.failoverOrigins[2].tlsSpkiSha256, spki)
 })

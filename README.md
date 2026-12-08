@@ -11,6 +11,7 @@ Manifest V3 browser extension for Elektrine Nerve: zero-knowledge password, pass
 - `content.js` & `content/`: Inline autofill picker, form field detection, save/update prompts, and Engram Markdown page extraction.
 - `passkey_page.js`, `passkey_bridge.js`, `passkey.js`: WebAuthn passkey bridge and signing flow.
 - `code_verify_content.js` & `lib/code_verify.js`: Verifies Elektrine web assets against signed release manifests (Ed25519 + ML-DSA-65) and Key Transparency checkpoints.
+- `lib/continuity.js`: Verifies signed `elektrine-continuity-manifest-v1` sovereign bootstrap manifests (Ed25519 + FIPS 204 ML-DSA-65, monotonic sequence anti-rollback, PQ anti-downgrade), resolves ordered failover origins (`backup_domains` -> `.onion` -> attested SEV-SNP Edge IPs with TLS SPKI pins), and verifies `zero-log-invariants-v1` UKI runtime attestations.
 - `lib/`: Vault encryption (`vault.js`, `crypto.js`), RFC 9807 OPAQUE + X-Wing PQ AKE (`opaque_client.js`, `xwing.js`), SRP-6a (`srp_client.js`), pinned release verification keys (`release_key.js`), TOTP, breach checks, and vendored `@noble/*` primitives under `lib/vendor/`.
 
 ## Load Unpacked

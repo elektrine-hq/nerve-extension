@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test *.test.js lib/*.test.js content/*.test.js"
+    "test": "node --test *.test.js lib/*.test.js content/*.test.js test/*.test.mjs"
   }
 }

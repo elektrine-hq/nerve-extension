@@ -1812,3 +1812,40 @@ select option {
   color: var(--warn-fg);
   font-size: 13px;
 }
+
+.continuity-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--err-border);
+  border-left: 2px solid var(--err-fg);
+  background: var(--err-bg);
+  color: var(--err-fg);
+  font-size: 12px;
+}
+
+.continuity-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.continuity-banner-body span {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.continuity-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.settings-row .value.continuity-alert {
+  color: var(--err-fg);
+  font-weight: 600;
+}

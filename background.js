@@ -65,7 +65,12 @@ import {
 } from "./lib/storage.js"
 import { engramErrorMessage, prepareEncryptedEngramSource } from "./lib/engram_capture.js"
 import { verifyPage } from "./lib/code_verify.js"
-import { isOfficialElektrineOrigin, sameNormalizedOrigin } from "./lib/release_key.js"
+import {
+  fetchAndVerifyContinuityManifest,
+  getPinnedContinuityManifest,
+  resolveFailoverOrigins
+} from "./lib/continuity.js"
+import { isOfficialElektrineOrigin, normalizeOrigin, sameNormalizedOrigin } from "./lib/release_key.js"
 import {
   verifyRemoteFileSize,
   fetchRemoteFile,
@@ -108,6 +113,10 @@ const OFFSCREEN_URL = "offscreen.html"
 const CLIPBOARD_CLEAR_ALARM = "nerve-clipboard-clear"
 const PAIRING_KEY_ALARM = "nerve-pairing-key"
 const VAULT_LOCK_ALARM = "nerve-vault-lock"
+const CONTINUITY_REFRESH_ALARM = "nerve-continuity-refresh"
+const CONTINUITY_REFRESH_PERIOD_MINUTES = 360
+const CONTINUITY_STATUS_STORAGE_KEY = "continuityStatus"
+const DEFAULT_CONTINUITY_ORIGIN = "https://elektrine.com"
 const VAULT_LOCK_EARLY_TOLERANCE_MS = 500
 const PAIRING_KEY_TTL_MS = 5 * 60 * 1000
 const ALLOWED_PAGE_PATTERNS = [
@@ -163,7 +172,9 @@ const MESSAGE_TYPES = {
   PASSKEY_PROMPT: "passkey:prompt",
   PASSKEY_PROMPT_UNLOCK: "passkey:prompt-unlock",
   PASSKEY_PROMPT_RESOLVE: "passkey:prompt-resolve",
-  PASSKEY_PROMPT_PING: "passkey:prompt-ping"
+  PASSKEY_PROMPT_PING: "passkey:prompt-ping",
+  CONTINUITY_STATUS: "continuity:status",
+  CONTINUITY_CHECK_FAILOVER: "continuity:check-failover"
 }
 
 const passkeys = createPasskeyFlow({
@@ -225,12 +236,16 @@ if (chrome.windows?.onRemoved) {
 if (chrome.runtime?.onInstalled) {
   chrome.runtime.onInstalled.addListener(() => {
     installContextMenus()
+    scheduleContinuityRefresh()
+    void refreshContinuityManifest().catch(() => {})
   })
 }
 
 if (chrome.runtime?.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
     installContextMenus()
+    scheduleContinuityRefresh()
+    void refreshContinuityManifest().catch(() => {})
   })
 }
 
@@ -264,6 +279,9 @@ if (chrome.alarms?.onAlarm) {
     }
     if (alarm.name === VAULT_LOCK_ALARM) {
       void enforceVaultExpiry()
+    }
+    if (alarm.name === CONTINUITY_REFRESH_ALARM) {
+      void refreshContinuityManifest().catch(() => {})
     }
   })
 }
@@ -464,6 +482,14 @@ async function handleMessage(message, sender) {
     case MESSAGE_TYPES.PAIRING_UNLOCK:
       assertExtensionPageSender(sender)
       return unlockFromPairing(message)
+
+    case MESSAGE_TYPES.CONTINUITY_STATUS:
+      assertExtensionPageSender(sender)
+      return handleContinuityStatus(message)
+
+    case MESSAGE_TYPES.CONTINUITY_CHECK_FAILOVER:
+      assertExtensionPageSender(sender)
+      return handleContinuityCheckFailover(message)
 
     default:
       throw new Error("Unsupported message type.")
@@ -2048,4 +2074,126 @@ async function clearClipboardNow() {
   } catch (error) {
     console.warn("Nerve could not clear the clipboard:", error.message)
   }
+}
+
+// ---- Continuity Manifest Refresh & Sovereign Failover ----------------------
+
+function scheduleContinuityRefresh() {
+  chrome.alarms?.create(CONTINUITY_REFRESH_ALARM, {
+    periodInMinutes: CONTINUITY_REFRESH_PERIOD_MINUTES
+  })
+}
+
+async function resolveContinuityOrigin(overrideOrigin = null) {
+  if (typeof overrideOrigin === "string" && overrideOrigin.trim()) {
+    return normalizeOrigin(overrideOrigin)
+  }
+  const settings = await getSettings()
+  return normalizeOrigin(settings.serverUrl) || DEFAULT_CONTINUITY_ORIGIN
+}
+
+function readStoredContinuityStatus() {
+  const area = chrome.storage?.local
+  if (!area || typeof area.get !== "function") return Promise.resolve(null)
+  return new Promise((resolve) => {
+    area.get(CONTINUITY_STATUS_STORAGE_KEY, (result) => {
+      void chrome.runtime?.lastError
+      resolve(result?.[CONTINUITY_STATUS_STORAGE_KEY] || null)
+    })
+  })
+}
+
+function writeStoredContinuityStatus(statusObj) {
+  const area = chrome.storage?.local
+  if (!area || typeof area.set !== "function") return Promise.resolve()
+  return new Promise((resolve) => {
+    area.set({ [CONTINUITY_STATUS_STORAGE_KEY]: statusObj }, () => {
+      void chrome.runtime?.lastError
+      resolve()
+    })
+  })
+}
+
+function summarizeContinuityStatus(result, pinned) {
+  const effectiveManifest = result?.manifest || pinned?.manifest || null
+  const failoverOrigins = Array.isArray(result?.failoverOrigins)
+    ? result.failoverOrigins
+    : resolveFailoverOrigins(effectiveManifest, { allowOnion: false })
+  const failoverActive = Boolean(result && !result.ok && result.failoverActive)
+  const failoverBanner = failoverActive
+    ? {
+        active: true,
+        reason: result.reason || "verification_failed",
+        message: result.error || "Primary Elektrine origin failed Continuity Manifest verification.",
+        recommendedOrigin: failoverOrigins[0]?.origin || null,
+        failoverOrigins
+      }
+    : { active: false, reason: null, message: null, recommendedOrigin: null, failoverOrigins }
+
+  return {
+    status: result?.status || (pinned ? "pinned" : "unverified"),
+    origin: result?.origin || pinned?.origin || null,
+    sequence: result?.sequence ?? pinned?.sequence ?? null,
+    pqVerified: Boolean(result?.pqVerified ?? pinned?.pqVerified),
+    signedBy: result?.signedBy ?? pinned?.signedBy ?? null,
+    pqSignedBy: result?.pqSignedBy ?? pinned?.pqSignedBy ?? null,
+    checkedAt: result?.checkedAt ?? pinned?.verifiedAt ?? null,
+    reason: result?.reason || null,
+    error: result?.error || null,
+    failoverActive,
+    failoverBanner,
+    failoverOrigins
+  }
+}
+
+async function refreshContinuityManifest(options = {}) {
+  const origin = await resolveContinuityOrigin(options.origin)
+  const allowOnion = Boolean(options.allowOnion)
+  const result = await fetchAndVerifyContinuityManifest(origin, {
+    allowOnion,
+    ...(options.trustedEd25519Keys ? { trustedEd25519Keys: options.trustedEd25519Keys } : {}),
+    ...(options.trustedPqKeys ? { trustedPqKeys: options.trustedPqKeys } : {}),
+    ...(options.allowLocal !== undefined ? { allowLocal: options.allowLocal } : {})
+  })
+  const pinned = result.pinned || (await getPinnedContinuityManifest(origin))
+  const summary = summarizeContinuityStatus(result, pinned)
+  await writeStoredContinuityStatus(summary)
+  return summary
+}
+
+async function handleContinuityStatus(message = {}) {
+  if (message.refresh === true) {
+    return refreshContinuityManifest({
+      origin: message.origin,
+      allowOnion: Boolean(message.allowOnion)
+    })
+  }
+
+  const origin = await resolveContinuityOrigin(message.origin)
+  const [stored, pinned] = await Promise.all([
+    readStoredContinuityStatus(),
+    getPinnedContinuityManifest(origin)
+  ])
+
+  if (stored && stored.origin === origin) {
+    const failoverOrigins = resolveFailoverOrigins(pinned?.manifest, {
+      allowOnion: Boolean(message.allowOnion)
+    })
+    return {
+      ...stored,
+      failoverOrigins: stored.failoverOrigins?.length ? stored.failoverOrigins : failoverOrigins
+    }
+  }
+
+  return summarizeContinuityStatus(null, pinned)
+}
+
+async function handleContinuityCheckFailover(message = {}) {
+  return refreshContinuityManifest({
+    origin: message.origin,
+    allowOnion: Boolean(message.allowOnion),
+    trustedEd25519Keys: message.trustedEd25519Keys,
+    trustedPqKeys: message.trustedPqKeys,
+    allowLocal: message.allowLocal
+  })
 }

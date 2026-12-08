@@ -80,7 +80,9 @@ const MESSAGE_TYPES = {
   SIGN_IN: "nerve:sign-in",
   PIN_CLEAR: "nerve:pin-clear",
   CLIPBOARD_CLEAR: "clipboard:schedule-clear",
-  FILL_ITEM: "nerve:fill-item"
+  FILL_ITEM: "nerve:fill-item",
+  CONTINUITY_STATUS: "continuity:status",
+  CONTINUITY_CHECK_FAILOVER: "continuity:check-failover"
 }
 const TABS = [
   { id: "vault", label: "Vault", icon: "vault" },
@@ -129,6 +131,7 @@ const state = {
   favicons: false,
   offline: false,
   syncedAt: 0,
+  continuity: null,
   clip: {
     mode: "article",
     title: "",
@@ -141,6 +144,7 @@ const state = {
 
 const app = document.querySelector("#app")
 const toast = document.querySelector("#toast")
+const continuityBanner = document.querySelector("#continuityBanner")
 let armTimer = null
 let toastTimer = null
 let totpTimer = null
@@ -171,12 +175,13 @@ async function init() {
 
 async function loadPrefs() {
   const prevPinReady = Boolean(state.prefs.pinReady)
-  const [vaultTimeout, passkeysEnabled, clipboardSeconds, neverSave, pin] = await Promise.all([
+  const [vaultTimeout, passkeysEnabled, clipboardSeconds, neverSave, pin, continuity] = await Promise.all([
     getVaultTimeout(),
     getPasskeysEnabled(),
     getClipboardClearSeconds(),
     getNeverSaveHosts(),
-    runtimeMessage({ type: MESSAGE_TYPES.PIN_STATUS }).catch(() => ({}))
+    runtimeMessage({ type: MESSAGE_TYPES.PIN_STATUS }).catch(() => ({})),
+    runtimeMessage({ type: MESSAGE_TYPES.CONTINUITY_STATUS }).catch(() => null)
   ])
 
   state.prefs = {
@@ -187,6 +192,10 @@ async function loadPrefs() {
     pin: Boolean(pin.enabled),
     pinReady: Boolean(pin.enabled && pin.available)
   }
+  if (continuity && typeof continuity === "object" && continuity.status) {
+    state.continuity = continuity
+  }
+  renderContinuityBanner()
   if (state.status === "locked") {
     const unlockInput = app.querySelector("#unlockPassword, #unlockPin")
     const hasUnlockInput = Boolean(unlockInput && (unlockInput.value || document.activeElement === unlockInput))
@@ -346,8 +355,51 @@ function render() {
   }
 
   toast.classList.toggle("no-nav", !hasNav())
+  renderContinuityBanner()
   app.querySelector("[data-autofocus]")?.focus()
   startTotpTicker()
+}
+
+function continuityStatusBadgeLabel() {
+  const c = state.continuity
+  if (!c || !c.status) return "Not checked"
+  if (c.failoverActive) {
+    const fallbackCount = Array.isArray(c.failoverOrigins) ? c.failoverOrigins.length : 0
+    return fallbackCount > 0 ? `Failover (${fallbackCount})` : "Failover alert"
+  }
+  if (c.status === "verified" || c.status === "pinned") {
+    const seq = Number.isInteger(c.sequence) ? `#${c.sequence}` : ""
+    const alg = c.pqVerified ? "PQ" : "Ed25519"
+    return [seq, alg].filter(Boolean).join(" · ")
+  }
+  return "Unverified"
+}
+
+function renderContinuityBanner() {
+  if (!continuityBanner) return
+  const c = state.continuity
+  if (!c?.failoverActive) {
+    continuityBanner.classList.add("hidden")
+    continuityBanner.innerHTML = ""
+    return
+  }
+
+  const recommended = c.failoverBanner?.recommendedOrigin || c.failoverOrigins?.[0]?.origin || ""
+  const summary = c.failoverBanner?.message || c.error || "Primary origin failed Continuity Manifest verification."
+  continuityBanner.classList.remove("hidden")
+  continuityBanner.innerHTML = `
+    <div class="continuity-banner-body">
+      <strong>Continuity failover</strong>
+      <span>${escapeHtml(summary)}</span>
+    </div>
+    <div class="continuity-banner-actions">
+      ${
+        recommended
+          ? `<button class="text-button" data-action="open-continuity-failover" data-url="${escapeAttribute(recommended)}">Open mirror</button>`
+          : ""
+      }
+      <button class="text-button" data-action="check-continuity">Recheck</button>
+    </div>`
 }
 
 function pageView() {
@@ -1336,6 +1388,10 @@ function settingsView() {
               ).join("")}
             </select>
           </div>
+          <button class="settings-row" data-action="check-continuity">
+            <span>Continuity manifest</span>
+            <span class="value${state.continuity?.failoverActive ? " continuity-alert" : ""}">${escapeHtml(continuityStatusBadgeLabel())}</span>
+          </button>
           <button class="settings-row" data-action="lock"><span>Lock now</span>${icon("lock")}</button>
         </div>
       </section>
@@ -1662,6 +1718,11 @@ function bindEvents() {
     }
     void handlers[form.dataset.form]?.(form)
   })
+
+  continuityBanner?.addEventListener("click", (event) => {
+    const target = event.target.closest("[data-action]")
+    if (target) void runAction(target.dataset.action, target)
+  })
 }
 
 async function runAction(action, target) {
@@ -1857,6 +1918,29 @@ async function runAction(action, target) {
       case "open-encryption":
         openUrl(`${state.settings.serverUrl.replace(/\/+$/, "")}/account/encrypted-data`)
         break
+      case "check-continuity": {
+        const res = await runtimeMessage({ type: MESSAGE_TYPES.CONTINUITY_CHECK_FAILOVER })
+        state.continuity = res
+        renderContinuityBanner()
+        if (state.status === "ready" && state.tab === "settings" && !state.page) render()
+        if (res?.failoverActive) {
+          showToast(res.error || "Primary failed verification — failover mirrors ready", "error")
+        } else if (res?.status === "verified") {
+          showToast(`Continuity verified (#${res.sequence}${res.pqVerified ? " · PQ" : ""})`)
+        } else {
+          showToast(res?.error || "Continuity status updated", "info")
+        }
+        break
+      }
+      case "open-continuity-failover": {
+        const fallbackUrl =
+          target.dataset.url ||
+          state.continuity?.failoverBanner?.recommendedOrigin ||
+          state.continuity?.failoverOrigins?.[0]?.origin ||
+          ""
+        if (fallbackUrl) openUrl(fallbackUrl)
+        break
+      }
       default:
         break
     }
