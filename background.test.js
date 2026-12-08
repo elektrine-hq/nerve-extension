@@ -18,7 +18,10 @@ import {
   sealItem
 } from "./lib/vault.js"
 import { decryptValue } from "./lib/crypto.js"
-import { canonicalContinuityPayload } from "./lib/continuity.js"
+import {
+  canonicalContinuityPayload,
+  computeRuntimeInvariantsDigestHex
+} from "./lib/continuity.js"
 import { keygen as mlDsaKeygen, sign as mlDsaSign } from "./lib/ml_dsa65.js"
 import { ed25519 } from "./lib/vendor/noble-curves/ed25519.js"
 
@@ -1983,4 +1986,74 @@ test("background handles continuity:status and continuity:check-failover with TO
   assert.equal(hijackCheck.failoverOrigins[1].origin, `http://${onion}`)
   assert.equal(hijackCheck.failoverOrigins[2].origin, "https://198.51.100.42")
   assert.equal(hijackCheck.failoverOrigins[2].tlsSpkiSha256, spki)
+})
+
+test("background verifies UKI runtime_invariants via continuity:verify-invariants and rejects tampered digests", async () => {
+  resetState()
+  localValues.serverUrl = "https://elektrine.com"
+
+  const makeInvariants = (overrides = {}) => {
+    const base = {
+      version: "zero-log-invariants-v1",
+      zero_writable_block_mounts: true,
+      writable_non_tmpfs_mounts: [],
+      swap_total_kb: 0,
+      zero_swap: true,
+      zero_shell_or_ssh_binaries: true,
+      found_shell_paths: [],
+      zero_unauthorized_outbound_sockets: true,
+      unauthorized_outbound_ports: [],
+      all_passed: true,
+      ...overrides
+    }
+    return {
+      ...base,
+      invariants_digest_hex: computeRuntimeInvariantsDigestHex(base)
+    }
+  }
+
+  const clean = makeInvariants()
+  const tampered = { ...clean, swap_total_kb: 1024 }
+
+  globalThis.fetch = async (url) => {
+    if (new URL(url).pathname === "/api/edge/attestations") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: "edge-attestations-v1",
+          sites: [
+            { name: "edge-bg1", runtime_invariants: clean },
+            { name: "edge-tampered", runtime_invariants: tampered }
+          ]
+        })
+      }
+    }
+    return { ok: false, status: 404, text: async () => "{}" }
+  }
+
+  const liveRes = await sendBgMessage({ type: "continuity:verify-invariants" }, extSender)
+  assert.equal(liveRes.ok, true)
+  assert.equal(liveRes.runtimeInvariants.status, "failed")
+  assert.equal(liveRes.runtimeInvariants.totalNodes, 2)
+  assert.equal(liveRes.runtimeInvariants.verifiedNodes, 1)
+  assert.equal(liveRes.runtimeInvariants.failedNodes, 1)
+  assert.equal(liveRes.runtimeInvariants.allPassed, false)
+  assert.equal(liveRes.runtimeInvariants.nodes[0].ok, true)
+  assert.equal(liveRes.runtimeInvariants.nodes[1].ok, false)
+
+  const directClean = await sendBgMessage(
+    { type: "continuity:verify-invariants", invariants: clean },
+    extSender
+  )
+  assert.equal(directClean.ok, true)
+  assert.equal(directClean.verification.ok, true)
+  assert.equal(directClean.verification.digestValid, true)
+
+  const directTampered = await sendBgMessage(
+    { type: "continuity:verify-invariants", invariants: tampered },
+    extSender
+  )
+  assert.equal(directTampered.ok, true)
+  assert.equal(directTampered.verification.ok, false)
 })

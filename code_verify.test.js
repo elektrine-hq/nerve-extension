@@ -2940,3 +2940,80 @@ test("code_verify_content.js flags empty action, method, formmethod, formaction,
   const afterSubmitReport = await cleanRun.flush()
   assert.ok(afterSubmitReport.inlineHandlers?.includes("form:password[native-submit]"))
 })
+
+test("verifyPage re-hashes SW-controlled resources from extension background only when allowlisted /sw.js matches manifest hash", async (t) => {
+  clearPinnedKtLogStatesForTests()
+  t.after(() => clearPinnedKtLogStatesForTests())
+
+  const swBytes = encoder.encode("// signed elektrine service worker\n")
+  const swHash = `sha384-${b64(new Uint8Array(await crypto.subtle.digest("SHA-384", swBytes)))}`
+  const wasmBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+  const wasmHash = `sha384-${b64(new Uint8Array(await crypto.subtle.digest("SHA-384", wasmBytes)))}`
+
+  const releaseKeys = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])
+  const releasePubB64 = b64(new Uint8Array(await crypto.subtle.exportKey("raw", releaseKeys.publicKey)))
+  const manifestObj = {
+    format: "elektrine-frontend-manifest-v1",
+    version: "2.0.0",
+    assets: {
+      "/assets/app.js": "sha384-APP",
+      "/wasm/elektrine_wasm_bg.wasm": wasmHash,
+      "/sw.js": swHash
+    },
+    inline: [],
+    serviceWorkers: ["/sw.js"]
+  }
+  const manifestRaw = JSON.stringify(manifestObj)
+  const manifestSig = b64(
+    new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, releaseKeys.privateKey, encoder.encode(manifestRaw)))
+  )
+
+  const swControlledReport = {
+    tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+    inline: [],
+    resources: [{ url: `${origin}/wasm/elektrine_wasm_bg.wasm`, hash: "sha384-SW_CONTROLLED_REJECTED" }],
+    wasmIntegrityMeta: { "/wasm/elektrine_wasm_bg.wasm": wasmHash },
+    serviceWorkers: [`${origin}/sw.js`],
+    serviceWorkerControlled: true
+  }
+
+  let servedSwBytes = swBytes
+  const fetchImpl = async (url) => {
+    if (url === `${origin}/api/build-manifest`) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: "2.0.0",
+          algorithm: "sha384",
+          assets: manifestObj.assets,
+          signed: { manifest: manifestRaw, signature: manifestSig }
+        })
+      }
+    }
+    if (url === `${origin}/sw.js`) {
+      return { ok: true, status: 200, arrayBuffer: async () => servedSwBytes.buffer.slice(servedSwBytes.byteOffset, servedSwBytes.byteOffset + servedSwBytes.byteLength) }
+    }
+    if (url === `${origin}/wasm/elektrine_wasm_bg.wasm`) {
+      return { ok: true, status: 200, arrayBuffer: async () => wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength) }
+    }
+    return { ok: false, status: 404 }
+  }
+
+  const okRes = await verifyPage(origin, swControlledReport, {
+    fetchImpl,
+    publicKeys: [releasePubB64],
+    requireKt: false
+  })
+  assert.equal(okRes.status, "verified")
+
+  // Tampered /sw.js bytes MUST fail even when /sw.js is allowlisted in manifest.serviceWorkers
+  servedSwBytes = encoder.encode("// tampered sw\n")
+  const tamperedRes = await verifyPage(origin, swControlledReport, {
+    fetchImpl,
+    publicKeys: [releasePubB64],
+    requireKt: false
+  })
+  assert.equal(tamperedRes.status, "failed")
+  assert.ok(tamperedRes.problems.some((p) => p.includes("Active Service Worker differs from the signed release: /sw.js")))
+})

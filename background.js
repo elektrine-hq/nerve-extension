@@ -68,7 +68,8 @@ import { verifyPage } from "./lib/code_verify.js"
 import {
   fetchAndVerifyContinuityManifest,
   getPinnedContinuityManifest,
-  resolveFailoverOrigins
+  resolveFailoverOrigins,
+  verifyRuntimeInvariants
 } from "./lib/continuity.js"
 import { isOfficialElektrineOrigin, normalizeOrigin, sameNormalizedOrigin } from "./lib/release_key.js"
 import {
@@ -174,7 +175,8 @@ const MESSAGE_TYPES = {
   PASSKEY_PROMPT_RESOLVE: "passkey:prompt-resolve",
   PASSKEY_PROMPT_PING: "passkey:prompt-ping",
   CONTINUITY_STATUS: "continuity:status",
-  CONTINUITY_CHECK_FAILOVER: "continuity:check-failover"
+  CONTINUITY_CHECK_FAILOVER: "continuity:check-failover",
+  CONTINUITY_VERIFY_INVARIANTS: "continuity:verify-invariants"
 }
 
 const passkeys = createPasskeyFlow({
@@ -490,6 +492,10 @@ async function handleMessage(message, sender) {
     case MESSAGE_TYPES.CONTINUITY_CHECK_FAILOVER:
       assertExtensionPageSender(sender)
       return handleContinuityCheckFailover(message)
+
+    case MESSAGE_TYPES.CONTINUITY_VERIFY_INVARIANTS:
+      assertExtensionPageSender(sender)
+      return handleContinuityVerifyInvariants(message)
 
     default:
       throw new Error("Unsupported message type.")
@@ -2114,7 +2120,7 @@ function writeStoredContinuityStatus(statusObj) {
   })
 }
 
-function summarizeContinuityStatus(result, pinned) {
+function summarizeContinuityStatus(result, pinned, runtimeInvariants = null) {
   const effectiveManifest = result?.manifest || pinned?.manifest || null
   const failoverOrigins = Array.isArray(result?.failoverOrigins)
     ? result.failoverOrigins
@@ -2142,21 +2148,136 @@ function summarizeContinuityStatus(result, pinned) {
     error: result?.error || null,
     failoverActive,
     failoverBanner,
-    failoverOrigins
+    failoverOrigins,
+    runtimeInvariants: runtimeInvariants || null
+  }
+}
+
+async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
+  const checkedAt = Date.now()
+  const fetchImpl = options.fetch || globalThis.fetch
+  if (!origin || typeof fetchImpl !== "function") {
+    return {
+      status: "unavailable",
+      checkedAt,
+      totalNodes: 0,
+      verifiedNodes: 0,
+      failedNodes: 0,
+      allPassed: null,
+      nodes: []
+    }
+  }
+
+  let resp = null
+  try {
+    resp = await fetchImpl(`${origin}/api/edge/attestations`, {
+      method: "GET",
+      cache: "no-store",
+      credentials: "omit",
+      headers: { accept: "application/json" }
+    })
+  } catch (_err) {
+    return {
+      status: "unavailable",
+      checkedAt,
+      totalNodes: 0,
+      verifiedNodes: 0,
+      failedNodes: 0,
+      allPassed: null,
+      nodes: []
+    }
+  }
+
+  if (!resp || !resp.ok) {
+    return {
+      status: "unavailable",
+      checkedAt,
+      totalNodes: 0,
+      verifiedNodes: 0,
+      failedNodes: 0,
+      allPassed: null,
+      nodes: []
+    }
+  }
+
+  let data = null
+  try {
+    data = typeof resp.json === "function" ? await resp.json() : JSON.parse(await resp.text())
+  } catch (_err) {
+    return {
+      status: "unavailable",
+      checkedAt,
+      totalNodes: 0,
+      verifiedNodes: 0,
+      failedNodes: 0,
+      allPassed: null,
+      nodes: []
+    }
+  }
+
+  const sites = Array.isArray(data?.sites) ? data.sites : []
+  const nodes = []
+  let verifiedNodes = 0
+  let failedNodes = 0
+
+  for (const site of sites) {
+    const name = String(site?.name || "edge")
+    if (!site || !site.runtime_invariants) {
+      nodes.push({
+        name,
+        ok: false,
+        digestValid: false,
+        allPassed: false,
+        reason: "missing_runtime_invariants",
+        checks: null
+      })
+      continue
+    }
+
+    const res = verifyRuntimeInvariants(site.runtime_invariants)
+    if (res.ok) {
+      verifiedNodes += 1
+    } else {
+      failedNodes += 1
+    }
+    nodes.push({
+      name,
+      ok: Boolean(res.ok),
+      digestValid: Boolean(res.digestValid),
+      allPassed: Boolean(res.allPassed),
+      reason: res.reason || null,
+      checks: res.checks || null
+    })
+  }
+
+  const status =
+    failedNodes > 0 ? "failed" : verifiedNodes > 0 ? "verified" : sites.length > 0 ? "missing" : "empty"
+
+  return {
+    status,
+    checkedAt,
+    totalNodes: sites.length,
+    verifiedNodes,
+    failedNodes,
+    allPassed: verifiedNodes > 0 && failedNodes === 0,
+    nodes
   }
 }
 
 async function refreshContinuityManifest(options = {}) {
   const origin = await resolveContinuityOrigin(options.origin)
   const allowOnion = Boolean(options.allowOnion)
-  const result = await fetchAndVerifyContinuityManifest(origin, {
-    allowOnion,
-    ...(options.trustedEd25519Keys ? { trustedEd25519Keys: options.trustedEd25519Keys } : {}),
-    ...(options.trustedPqKeys ? { trustedPqKeys: options.trustedPqKeys } : {}),
-    ...(options.allowLocal !== undefined ? { allowLocal: options.allowLocal } : {})
-  })
+  const [result, runtimeInvariants] = await Promise.all([
+    fetchAndVerifyContinuityManifest(origin, {
+      allowOnion,
+      ...(options.trustedEd25519Keys ? { trustedEd25519Keys: options.trustedEd25519Keys } : {}),
+      ...(options.trustedPqKeys ? { trustedPqKeys: options.trustedPqKeys } : {}),
+      ...(options.allowLocal !== undefined ? { allowLocal: options.allowLocal } : {})
+    }),
+    fetchAndVerifyEdgeRuntimeInvariants(origin, { fetch: options.fetch })
+  ])
   const pinned = result.pinned || (await getPinnedContinuityManifest(origin))
-  const summary = summarizeContinuityStatus(result, pinned)
+  const summary = summarizeContinuityStatus(result, pinned, runtimeInvariants)
   await writeStoredContinuityStatus(summary)
   return summary
 }
@@ -2196,4 +2317,13 @@ async function handleContinuityCheckFailover(message = {}) {
     trustedPqKeys: message.trustedPqKeys,
     allowLocal: message.allowLocal
   })
+}
+
+async function handleContinuityVerifyInvariants(message = {}) {
+  if (message.invariants && typeof message.invariants === "object") {
+    return { verification: verifyRuntimeInvariants(message.invariants) }
+  }
+  const origin = await resolveContinuityOrigin(message.origin)
+  const runtimeInvariants = await fetchAndVerifyEdgeRuntimeInvariants(origin)
+  return { origin, runtimeInvariants }
 }
