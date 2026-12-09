@@ -307,3 +307,37 @@ test("verifyRuntimeInvariants validates zero-log-invariants-v1 SHA-256 digest an
   assert.equal(failRes.allPassed, false)
   assert.equal(failRes.reason, "invariants_failed")
 })
+
+test("verifyContinuityManifest fails closed when trustedEd25519Keys or trustedPqKeys are empty", () => {
+  const edKp = ed25519.keygen()
+  const pqKp = mlDsaKeygen()
+  const signed = signTestManifest(makeUnsignedManifest({ sequence: 10 }), edKp, pqKp)
+
+  // Non-official origin without explicit trusted keys -> defaults to [] -> fails closed
+  const nonOfficial = verifyContinuityManifest(signed, {
+    nowMs: FIXED_NOW_MS,
+    origin: "https://untrusted-mirror.example"
+  })
+  assert.equal(nonOfficial.ok, false)
+  assert.equal(nonOfficial.reason, "no_trusted_signers")
+
+  // Explicit empty trustedEd25519Keys -> fails closed
+  const emptyEd = verifyContinuityManifest(signed, {
+    nowMs: FIXED_NOW_MS,
+    origin: "https://elektrine.com",
+    trustedEd25519Keys: [],
+    trustedPqKeys: [bytesToBase64(pqKp.publicKey)]
+  })
+  assert.equal(emptyEd.ok, false)
+  assert.equal(emptyEd.reason, "no_trusted_signers")
+
+  // Valid Ed25519 key but empty trustedPqKeys when PQ signature is present -> fails closed
+  const emptyPq = verifyContinuityManifest(signed, {
+    nowMs: FIXED_NOW_MS,
+    origin: "https://elektrine.com",
+    trustedEd25519Keys: [bytesToBase64(edKp.publicKey)],
+    trustedPqKeys: []
+  })
+  assert.equal(emptyPq.ok, false)
+  assert.equal(emptyPq.reason, "no_trusted_pq_signers")
+})

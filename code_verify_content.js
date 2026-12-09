@@ -1760,11 +1760,9 @@
     }
 
     enabledState = true
-    const hasHighSignal =
-      discoveredInlineHandlers.size > 0 ||
-      discoveredUnsafeUrls.size > 0 ||
-      discoveredWasmMetaMalformed
-    schedule({ immediate: hasHighSignal })
+    // Run the initial verification scan immediately (0ms); keep debounce only
+    // for subsequent benign DOM mutations.
+    schedule({ immediate: true })
     if (typeof document?.addEventListener === "function") {
       document.addEventListener("DOMContentLoaded", () => schedule({ immediate: true }), { once: true })
       document.addEventListener("submit", handleUnpreventedSensitiveSubmit, false)

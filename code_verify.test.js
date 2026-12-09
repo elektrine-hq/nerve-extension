@@ -1618,12 +1618,14 @@ test("schedule() enforces hard max-wait deadline under continuous mutations and 
     enabledCb({ enabled: true })
     await Promise.resolve()
 
-    // Initial schedule at t=1000
+    // Initial schedule at t=1000 MUST run immediately (0ms debounce)
     assert.equal(scheduledTimers.length, 1)
-    assert.ok(scheduledTimers[0].delay > 0 && scheduledTimers[0].delay <= 500)
+    assert.equal(scheduledTimers[0].delay, 0, "initial verification scan must run immediately with 0ms delay")
+    await scheduledTimers[0].fn()
+    assert.equal(sent.length, 1)
 
-    // Continuous benign <link> mutations every 100ms up to 500ms must hit the hard deadline
-    for (let step = 1; step <= 5; step += 1) {
+    // Subsequent benign <link> mutations debounce (200ms) and hit the 500ms hard deadline
+    for (let step = 1; step <= 6; step += 1) {
       fakeNow += 100
       mutationCb([
         {
@@ -1638,6 +1640,12 @@ test("schedule() enforces hard max-wait deadline under continuous mutations and 
           ]
         }
       ])
+      if (step === 1) {
+        assert.ok(
+          scheduledTimers.at(-1).delay > 0 && scheduledTimers.at(-1).delay <= 200,
+          "subsequent benign mutations remain debounced"
+        )
+      }
     }
     const deadlineEntry = scheduledTimers.at(-1)
     assert.equal(deadlineEntry.delay, 0, "continuous mutations must hit max-wait deadline with 0ms immediate timer")
@@ -1663,7 +1671,7 @@ test("schedule() enforces hard max-wait deadline under continuous mutations and 
 
     // Flush the report
     await deadlineEntry.fn()
-    assert.equal(sent.length, 1)
+    assert.equal(sent.length, 2)
 
     // High-signal violation (inline event handler) MUST immediately schedule with delay 0
     fakeNow += 10
@@ -1676,20 +1684,20 @@ test("schedule() enforces hard max-wait deadline under continuous mutations and 
     const urgentEntry = scheduledTimers.at(-1)
     assert.equal(urgentEntry.delay, 0, "high-signal violation must bypass debounce")
     await urgentEntry.fn()
-    assert.equal(sent.length, 2)
+    assert.equal(sent.length, 3)
 
     // DOMContentLoaded and load listeners must also bypass debounce (delay === 0)
     assert.equal(typeof docListeners.get("DOMContentLoaded"), "function")
     docListeners.get("DOMContentLoaded")()
     assert.equal(scheduledTimers.at(-1).delay, 0)
     await scheduledTimers.at(-1).fn()
-    assert.equal(sent.length, 3)
+    assert.equal(sent.length, 4)
 
     assert.equal(typeof globalListeners.get("load"), "function")
     globalListeners.get("load")()
     assert.equal(scheduledTimers.at(-1).delay, 0)
     await scheduledTimers.at(-1).fn()
-    assert.equal(sent.length, 4)
+    assert.equal(sent.length, 5)
   } finally {
     Date.now = origDateNow
   }
@@ -2218,7 +2226,7 @@ test("code_verify_content.js hashUrl aborts hanging fetch via AbortController ti
     globalThis.btoa,
     class { observe() {}; disconnect() {} },
     (fn, ms) => {
-      if (typeof scheduled !== "function" && ms === 200) {
+      if (typeof scheduled !== "function" && ms === 0) {
         scheduled = fn
         return 1
       }
@@ -2941,7 +2949,7 @@ test("code_verify_content.js flags empty action, method, formmethod, formaction,
   assert.ok(afterSubmitReport.inlineHandlers?.includes("form:password[native-submit]"))
 })
 
-test("verifyPage re-hashes SW-controlled resources from extension background only when allowlisted /sw.js matches manifest hash", async (t) => {
+test("verifyPage verifies pinned /sw.js and marks SW-controlled resources unverifiable_service_worker without TOCTOU re-fetch", async (t) => {
   clearPinnedKtLogStatesForTests()
   t.after(() => clearPinnedKtLogStatesForTests())
 
@@ -2969,7 +2977,7 @@ test("verifyPage re-hashes SW-controlled resources from extension background onl
   )
 
   const swControlledReport = {
-    tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+    tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP", hash: "sha384-SW_CONTROLLED_REJECTED" }],
     inline: [],
     resources: [{ url: `${origin}/wasm/elektrine_wasm_bg.wasm`, hash: "sha384-SW_CONTROLLED_REJECTED" }],
     wasmIntegrityMeta: { "/wasm/elektrine_wasm_bg.wasm": wasmHash },
@@ -2978,7 +2986,9 @@ test("verifyPage re-hashes SW-controlled resources from extension background onl
   }
 
   let servedSwBytes = swBytes
+  const fetchedUrls = []
   const fetchImpl = async (url) => {
+    fetchedUrls.push(url)
     if (url === `${origin}/api/build-manifest`) {
       return {
         ok: true,
@@ -2992,20 +3002,47 @@ test("verifyPage re-hashes SW-controlled resources from extension background onl
       }
     }
     if (url === `${origin}/sw.js`) {
-      return { ok: true, status: 200, arrayBuffer: async () => servedSwBytes.buffer.slice(servedSwBytes.byteOffset, servedSwBytes.byteOffset + servedSwBytes.byteLength) }
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () =>
+          servedSwBytes.buffer.slice(servedSwBytes.byteOffset, servedSwBytes.byteOffset + servedSwBytes.byteLength)
+      }
     }
-    if (url === `${origin}/wasm/elektrine_wasm_bg.wasm`) {
-      return { ok: true, status: 200, arrayBuffer: async () => wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength) }
+    if (url === `${origin}/wasm/elektrine_wasm_bg.wasm` || url === `${origin}/assets/app.js`) {
+      throw new Error(`TOCTOU network re-fetch must not occur for ${url}`)
     }
     return { ok: false, status: 404 }
   }
 
-  const okRes = await verifyPage(origin, swControlledReport, {
+  const swWarnRes = await verifyPage(origin, swControlledReport, {
     fetchImpl,
     publicKeys: [releasePubB64],
     requireKt: false
   })
-  assert.equal(okRes.status, "verified")
+  assert.equal(swWarnRes.status, "unverifiable_service_worker")
+  assert.equal(swWarnRes.warning, true)
+  assert.deepEqual(swWarnRes.unverifiableResources, ["/wasm/elektrine_wasm_bg.wasm", "/assets/app.js"])
+  assert.ok(swWarnRes.problems.some((p) => p.includes("/wasm/elektrine_wasm_bg.wasm")))
+  assert.equal(fetchedUrls.includes(`${origin}/sw.js`), true)
+  assert.equal(fetchedUrls.includes(`${origin}/wasm/elektrine_wasm_bg.wasm`), false)
+  assert.equal(fetchedUrls.includes(`${origin}/assets/app.js`), false)
+
+  // Unlisted SW-controlled resource MUST still hard-fail rather than degrade to warning
+  const unlistedReport = {
+    ...swControlledReport,
+    resources: [
+      ...swControlledReport.resources,
+      { url: `${origin}/assets/evil.js`, hash: "sha384-SW_CONTROLLED_REJECTED" }
+    ]
+  }
+  const unlistedRes = await verifyPage(origin, unlistedReport, {
+    fetchImpl,
+    publicKeys: [releasePubB64],
+    requireKt: false
+  })
+  assert.equal(unlistedRes.status, "failed")
+  assert.ok(unlistedRes.problems.some((p) => p.includes("/assets/evil.js")))
 
   // Tampered /sw.js bytes MUST fail even when /sw.js is allowlisted in manifest.serviceWorkers
   servedSwBytes = encoder.encode("// tampered sw\n")
