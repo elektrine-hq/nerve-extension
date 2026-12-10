@@ -92,6 +92,26 @@
     "vault-setup-password",
     "vault-newCode-password"
   ])
+  const EXPECTED_AUTH_CRYPTO_HOOKS = new Set([
+    "SrpLogin",
+    "RegisterVault",
+    "RegisterVaultHook",
+    "AuthForm",
+    "SrpConfirm",
+    "ElektrinedConnect",
+    "MonarchUpgrade",
+    "RecoveryPhraseReset"
+  ])
+  const EXPECTED_AUTH_CRYPTO_FORM_ATTRS = [
+    "data-elektrine-crypto-form",
+    "data-srp-login-form",
+    "data-srp-reset-form",
+    "data-private-mailbox-login-form",
+    "data-private-mailbox-password-form"
+  ]
+  const CSS_ATTR_EXFIL_SELECTOR_RE =
+    /(?:input\s*\[\s*value\b|\[\s*value\s*(?:\^=|\$=|\*=|~=|!=|=))/i
+  const CSS_URL_CALL_RE = /\burl\s*\(/i
   const DEBOUNCE_MS = 200
   const MAX_SCHEDULE_WAIT_MS = 500
 
@@ -109,6 +129,11 @@
   let discoveredWasmMetaJson = null
   let discoveredWasmMetaMap = null
   let discoveredWasmMetaMalformed = false
+  let discoveredImportMapJson = null
+  let discoveredImportMapIntegrity = null
+  let discoveredImportMapMalformed = false
+  let discoveredModuleScriptBeforeImportMap = false
+  let headCompletedNotified = Boolean(document?.body)
 
   let enabledState = null // null = pending, true = enabled, false = disabled
   let timer = null
@@ -258,6 +283,84 @@
     return changed
   }
 
+  function browserSupportsImportMapIntegrity() {
+    const supportsImportMap =
+      typeof HTMLScriptElement === "function" &&
+      typeof HTMLScriptElement.supports === "function" &&
+      HTMLScriptElement.supports("importmap")
+    if (!supportsImportMap) return false
+
+    const brands = navigator?.userAgentData?.brands
+    if (Array.isArray(brands)) {
+      for (const entry of brands) {
+        const brand = String(entry?.brand || "")
+        const major = Number.parseInt(String(entry?.version || ""), 10)
+        if (!Number.isFinite(major)) continue
+        if (/Chromium|Google Chrome|Microsoft Edge|Brave|Opera/i.test(brand) && major >= 127) {
+          return true
+        }
+      }
+    }
+
+    const ua = String(navigator?.userAgent || "")
+    const chromiumMatch = ua.match(/(?:Chrom(?:e|ium)|Edg|OPR)\/(\d+)/i)
+    if (chromiumMatch) return Number.parseInt(chromiumMatch[1], 10) >= 127
+    const firefoxMatch = ua.match(/Firefox\/(\d+)/i)
+    if (firefoxMatch) return Number.parseInt(firefoxMatch[1], 10) >= 133
+    const safariMatch = ua.match(/Version\/(\d+)(?:\.\d+)?\s+Safari\//i)
+    if (safariMatch) return Number.parseInt(safariMatch[1], 10) >= 18
+    return false
+  }
+
+  function inspectImportMapText(text) {
+    if (!text) {
+      if (!discoveredImportMapMalformed) {
+        discoveredImportMapMalformed = true
+        return true
+      }
+      return false
+    }
+    if (discoveredImportMapJson !== null && discoveredImportMapJson !== text) {
+      if (!discoveredImportMapMalformed) {
+        discoveredImportMapMalformed = true
+        return true
+      }
+      return false
+    }
+    if (discoveredImportMapJson === text) return false
+
+    discoveredImportMapJson = text
+    try {
+      const parsed = JSON.parse(text)
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        discoveredImportMapMalformed = true
+        return true
+      }
+      const keys = Object.keys(parsed)
+      if (keys.length !== 1 || keys[0] !== "integrity") {
+        discoveredImportMapMalformed = true
+        return true
+      }
+      const integrity = parsed.integrity
+      if (!integrity || typeof integrity !== "object" || Array.isArray(integrity)) {
+        discoveredImportMapMalformed = true
+        return true
+      }
+      const cleanMap = {}
+      for (const [k, v] of Object.entries(integrity)) {
+        if (typeof k !== "string" || !k.trim() || typeof v !== "string" || !v.trim()) {
+          discoveredImportMapMalformed = true
+          return true
+        }
+        cleanMap[k] = v
+      }
+      discoveredImportMapIntegrity = cleanMap
+    } catch (_err) {
+      discoveredImportMapMalformed = true
+    }
+    return true
+  }
+
   function inspectScriptNode(script) {
     // Browsers do NOT enforce SRI (`integrity`) on SVGScriptElement (`<svg><script href/xlink:href>`)
     // and ignore `src` on it. Reject any non-HTML <script> or any <script> carrying href/xlink:href.
@@ -281,12 +384,18 @@
     if (!EXECUTABLE_TYPES.includes(type)) return false
 
     const rawSrc = script.src || script.getAttribute?.("src") || ""
+    if (type === "module" && discoveredImportMapJson === null) {
+      discoveredModuleScriptBeforeImportMap = true
+    }
     if (rawSrc) {
       const integrity = script.integrity || script.getAttribute?.("integrity") || null
       return recordTag(rawSrc, integrity, { suppressResource: true })
     }
 
     const text = String(script.textContent || "").trim()
+    if (type === "importmap") {
+      return inspectImportMapText(text)
+    }
     if (!text) return false
     const before = discoveredInlineTexts.size
     discoveredInlineTexts.add(text)
@@ -494,6 +603,57 @@
     return null
   }
 
+  function formHasExpectedAuthCryptoHook(form, attrsList, routePath) {
+    const phxHook = (elementGetAttribute(form, attrsList, "phx-hook") || "").trim()
+    if (phxHook && EXPECTED_AUTH_CRYPTO_HOOKS.has(phxHook)) {
+      return true
+    }
+
+    for (const marker of EXPECTED_AUTH_CRYPTO_FORM_ATTRS) {
+      if (elementHasAttribute(form, attrsList, marker)) {
+        const val = (elementGetAttribute(form, attrsList, marker) || "").trim().toLowerCase()
+        if (val !== "false") return true
+      }
+    }
+
+    // Account sub-forms may bind per-input `data-srp-confirm` or an enclosing LiveView crypto hook.
+    if (routePath === "/account" || routePath.startsWith("/account/")) {
+      const inputs = []
+      if (typeof form?.querySelectorAll === "function") {
+        try {
+          inputs.push(...form.querySelectorAll("input[type='password']"))
+        } catch (_err) {
+          // Fall through for synthetic mock nodes.
+        }
+      }
+      if (form?.elements && typeof form.elements.length === "number") {
+        for (let i = 0; i < form.elements.length; i += 1) {
+          if (isPasswordInputElement(form.elements[i])) inputs.push(form.elements[i])
+        }
+      }
+      if (
+        inputs.some((inp) => {
+          const inpAttrs = inp?.attributes ? Array.from(inp.attributes) : []
+          return (
+            elementHasAttribute(inp, inpAttrs, "data-srp-confirm") ||
+            elementHasAttribute(inp, inpAttrs, "data-elektrine-crypto-form")
+          )
+        })
+      ) {
+        return true
+      }
+      let ancestor = form?.parentElement || form?.parentNode || null
+      while (ancestor && ancestor !== document && ancestor !== document.documentElement) {
+        const ancAttrs = ancestor.attributes ? Array.from(ancestor.attributes) : []
+        const ancHook = (elementGetAttribute(ancestor, ancAttrs, "phx-hook") || "").trim()
+        if (ancHook && EXPECTED_AUTH_CRYPTO_HOOKS.has(ancHook)) return true
+        ancestor = ancestor.parentElement || ancestor.parentNode || null
+      }
+    }
+
+    return false
+  }
+
   function inspectPasswordFormOrInput(element, tagName, attrs, { knownHasPassword = false } = {}) {
     let changed = false
     const isPwInput = isSensitiveInputElement(element)
@@ -617,6 +777,27 @@
           }
         }
       }
+
+      // On /login, /register, and /account/*, every password form MUST carry its
+      // expected client-side cryptographic hook (e.g. phx-hook="SrpLogin" /
+      // "RegisterVault" / "RegisterVaultHook" / "AuthForm" or data-elektrine-crypto-form).
+      // A tampered server stripping the hook would downgrade the form into a
+      // plaintext password POST.
+      if (
+        isAuthRoute &&
+        (routePath === "/login" ||
+          routePath === "/register" ||
+          routePath.startsWith("/register/") ||
+          routePath === "/account" ||
+          routePath.startsWith("/account/")) &&
+        !formHasExpectedAuthCryptoHook(element, attrs, routePath)
+      ) {
+        const key = "form:password[missing-crypto-hook]"
+        if (!discoveredInlineHandlers.has(key)) {
+          discoveredInlineHandlers.add(key)
+          changed = true
+        }
+      }
     }
 
     if ((tagName === "button" || tagName === "input") && !isPwForm) {
@@ -720,6 +901,11 @@
           discoveredInlineHandlers.add(key)
           changed = true
         }
+      } else if (attrName === "style") {
+        const rawStyle = String(attr?.value || "")
+        if (rawStyle.trim() && inspectCssText(rawStyle, { source: `${tagName}[style]` })) {
+          changed = true
+        }
       } else if (attrName === "srcdoc" && tagName === "iframe") {
         const hasSandbox =
           typeof element.hasAttribute === "function"
@@ -804,16 +990,23 @@
       .replace(/\\([^\n\r\f0-9a-fA-F])/g, "$1")
   }
 
-  function inspectStyleNode(style) {
-    if (!style || typeof style !== "object") return false
-    const rawCss = String(style.textContent || "")
-    if (!rawCss.trim()) return false
+  function inspectCssText(rawCss, { source = "style" } = {}) {
+    if (!rawCss || !String(rawCss).trim()) return false
     const normalized = normalizeCssForInspection(rawCss)
     let changed = false
 
     if (/@import\b/i.test(normalized)) {
-      if (!discoveredInlineHandlers.has("style[@import]")) {
-        discoveredInlineHandlers.add("style[@import]")
+      const key = `${source}[@import]`
+      if (!discoveredInlineHandlers.has(key)) {
+        discoveredInlineHandlers.add(key)
+        changed = true
+      }
+    }
+
+    if (CSS_ATTR_EXFIL_SELECTOR_RE.test(normalized) && CSS_URL_CALL_RE.test(normalized)) {
+      const key = `${source}[attr-selector-exfil]`
+      if (!discoveredInlineHandlers.has(key)) {
+        discoveredInlineHandlers.add(key)
         changed = true
       }
     }
@@ -857,6 +1050,11 @@
     }
 
     return changed
+  }
+
+  function inspectStyleNode(style) {
+    if (!style || typeof style !== "object") return false
+    return inspectCssText(String(style.textContent || ""), { source: "style" })
   }
 
   function inspectWasmMetaNode(meta) {
@@ -1555,11 +1753,16 @@
         document.querySelector(SENSITIVE_INPUT_SELECTOR)
     )
 
+    const headParsing = document?.readyState === "loading" && !document?.body
+
     const payload = {
       tags,
       inline: [...discoveredInlineHashes],
       resources,
       hasSensitiveInputs
+    }
+    if (headParsing) {
+      payload.headParsing = true
     }
     if (detectedServiceWorkers.size > 0) {
       payload.serviceWorkers = [...detectedServiceWorkers]
@@ -1577,6 +1780,14 @@
       payload.wasmIntegrityMetaMalformed = true
     } else if (discoveredWasmMetaMap) {
       payload.wasmIntegrityMeta = discoveredWasmMetaMap
+    }
+    if (discoveredImportMapMalformed) {
+      payload.importMapMalformed = true
+    } else if (discoveredImportMapIntegrity) {
+      payload.importMapIntegrity = discoveredImportMapIntegrity
+      if (!discoveredModuleScriptBeforeImportMap && browserSupportsImportMapIntegrity()) {
+        payload.importMapIntegrityEnforced = true
+      }
     }
 
     const response = await message({ type: "code-verify:report", report: payload })
@@ -1633,6 +1844,7 @@
     const prevUnsafeUrls = discoveredUnsafeUrls.size
     const prevInlineTexts = discoveredInlineTexts.size
     const prevWasmMalformed = discoveredWasmMetaMalformed
+    const prevImportMapMalformed = discoveredImportMapMalformed
 
     for (const record of records) {
       if (record.type === "childList") {
@@ -1684,11 +1896,22 @@
       renderLockdownBanner()
     }
 
+    let headJustCompletedWithoutWasmMeta = false
+    if (!headCompletedNotified && document?.body) {
+      headCompletedNotified = true
+      if (!discoveredWasmMetaMap) {
+        headJustCompletedWithoutWasmMeta = true
+        changed = true
+      }
+    }
+
     const highSignal =
       discoveredInlineHandlers.size > prevHandlers ||
       discoveredUnsafeUrls.size > prevUnsafeUrls ||
       discoveredInlineTexts.size > prevInlineTexts ||
-      (!prevWasmMalformed && discoveredWasmMetaMalformed)
+      (!prevWasmMalformed && discoveredWasmMetaMalformed) ||
+      (!prevImportMapMalformed && discoveredImportMapMalformed) ||
+      headJustCompletedWithoutWasmMeta
 
     if ((changed || highSignal) && enabledState === true) {
       schedule({ immediate: highSignal })
@@ -1699,6 +1922,16 @@
     chrome.runtime.onMessage.addListener((msg) => {
       if (msg?.type === "code-verify:lockdown" && enabledState === true) {
         engageCodeIntegrityLockdown(Array.isArray(msg.problems) ? msg.problems : [])
+      } else if (msg?.type === "code-verify:reverify" && enabledState === true) {
+        let isTopFrame = true
+        try {
+          isTopFrame = window.self === window.top
+        } catch (_err) {
+          isTopFrame = false
+        }
+        if (isTopFrame) {
+          schedule({ immediate: true })
+        }
       }
     })
   }
@@ -1727,6 +1960,33 @@
     })
   }
   scanCurrentDom()
+
+  function handleAuthMissingCryptoHookSubmit(event) {
+    if (enabledState !== true) return
+    if (!event) return
+    const routePath = currentRoutePathname()
+    if (
+      routePath !== "/login" &&
+      routePath !== "/register" &&
+      !routePath.startsWith("/register/") &&
+      routePath !== "/account" &&
+      !routePath.startsWith("/account/")
+    ) {
+      return
+    }
+    const form = event.target
+    if (!form || !formContainsPasswordInput(form)) return
+    const formAttrs = form.attributes ? Array.from(form.attributes) : []
+    if (formHasExpectedAuthCryptoHook(form, formAttrs, routePath)) return
+
+    event.preventDefault?.()
+    event.stopImmediatePropagation?.()
+    discoveredInlineHandlers.add("form:password[missing-crypto-hook]")
+    engageCodeIntegrityLockdown([
+      "Blocked password form submission missing required client-side cryptographic hook (possible plaintext downgrade)."
+    ])
+    schedule({ immediate: true })
+  }
 
   function handleUnpreventedSensitiveSubmit(event) {
     if (enabledState !== true) return
@@ -1765,6 +2025,7 @@
     schedule({ immediate: true })
     if (typeof document?.addEventListener === "function") {
       document.addEventListener("DOMContentLoaded", () => schedule({ immediate: true }), { once: true })
+      document.addEventListener("submit", handleAuthMissingCryptoHookSubmit, true)
       document.addEventListener("submit", handleUnpreventedSensitiveSubmit, false)
     }
     if (typeof globalThis.addEventListener === "function") {

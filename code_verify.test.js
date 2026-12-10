@@ -2013,7 +2013,7 @@ test("code_verify_content.js flags phx-change/blur/key bindings on password inpu
     return Promise.resolve().then(() => scheduled()).then(() => sent.at(-1))
   }
 
-  // 1. Clean login form on /login -> no violations
+  // 1. Clean login form on /login carrying expected SRP crypto hook -> no violations
   const cleanPw = {
     nodeName: "INPUT",
     type: "password",
@@ -2024,8 +2024,11 @@ test("code_verify_content.js flags phx-change/blur/key bindings on password inpu
   }
   const cleanLoginForm = {
     nodeName: "FORM",
-    attributes: [{ name: "action", value: "/login" }],
-    getAttribute: (k) => (k === "action" ? "/login" : null),
+    attributes: [
+      { name: "action", value: "/login" },
+      { name: "phx-hook", value: "SrpLogin" }
+    ],
+    getAttribute: (k) => (k === "action" ? "/login" : k === "phx-hook" ? "SrpLogin" : null),
     elements: [cleanPw]
   }
   cleanPw.form = cleanLoginForm
@@ -3053,4 +3056,398 @@ test("verifyPage verifies pinned /sw.js and marks SW-controlled resources unveri
   })
   assert.equal(tamperedRes.status, "failed")
   assert.ok(tamperedRes.problems.some((p) => p.includes("Active Service Worker differs from the signed release: /sw.js")))
+})
+
+test("code_verify_content.js blocks auth password forms stripped of crypto hooks and detects CSS attribute-selector exfil & inline style URLs", async () => {
+  const contentScript = readFileSync(join(here, "code_verify_content.js"), "utf8")
+
+  function setupRoute(pathname, nodes, styles = []) {
+    const sent = []
+    const docListeners = new Map()
+    const appended = []
+    let scheduled = null
+    let enabledCb = null
+
+    const document = {
+      documentElement: {
+        nodeName: "HTML",
+        attributes: [],
+        prepend(el) {
+          appended.push(el)
+        },
+        appendChild(el) {
+          appended.push(el)
+        }
+      },
+      createElement(tag) {
+        return {
+          nodeName: tag.toUpperCase(),
+          attributes: [],
+          setAttribute() {}
+        }
+      },
+      addEventListener(type, fn, capture) {
+        if (!docListeners.has(type)) docListeners.set(type, [])
+        docListeners.get(type).push({ fn, capture: Boolean(capture) })
+      },
+      querySelector(sel) {
+        if (sel.includes("input[type='password']")) {
+          return nodes.find((n) => n.nodeName === "INPUT" && n.type === "password") || null
+        }
+        return null
+      },
+      querySelectorAll(sel) {
+        if (sel === "*") return nodes
+        if (sel === "style") return styles
+        if (sel.includes("input[type='password']")) {
+          return nodes.filter((n) => n.nodeName === "INPUT" && n.type === "password")
+        }
+        return []
+      }
+    }
+
+    const sandbox = {
+      TextEncoder,
+      URL,
+      crypto,
+      btoa,
+      location: { origin, href: `${origin}${pathname}`, pathname },
+      document,
+      navigator: {},
+      performance: { getEntriesByType: () => [] },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout(fn) {
+        scheduled = fn
+        return 1
+      },
+      clearTimeout() {},
+      chrome: {
+        runtime: {
+          lastError: null,
+          sendMessage(msg, cb) {
+            if (msg.type === "code-verify:enabled") {
+              enabledCb = cb
+              return
+            }
+            if (msg.type === "code-verify:report") {
+              sent.push(msg.report)
+              cb?.({ status: "verified" })
+            }
+          }
+        }
+      }
+    }
+    sandbox.globalThis = sandbox
+    vm.runInNewContext(contentScript, sandbox)
+    enabledCb({ enabled: true })
+
+    return {
+      docListeners,
+      appended,
+      async flush() {
+        await Promise.resolve()
+        if (scheduled) {
+          const fn = scheduled
+          scheduled = null
+          await fn()
+        }
+        return sent.at(-1)
+      }
+    }
+  }
+
+  // 1. Tampered /login form missing phx-hook="SrpLogin" / data-elektrine-crypto-form -> flagged AND submit blocked + lockdown
+  const loginPw = {
+    nodeName: "INPUT",
+    type: "password",
+    value: "hunter2",
+    disabled: false,
+    readOnly: false,
+    attributes: [{ name: "type", value: "password" }, { name: "name", value: "user[password]" }]
+  }
+  const strippedLoginForm = {
+    nodeName: "FORM",
+    attributes: [{ name: "action", value: "/login" }, { name: "method", value: "post" }],
+    getAttribute: (k) => (k === "action" ? "/login" : k === "method" ? "post" : null),
+    hasAttribute: (k) => k === "action" || k === "method",
+    elements: [loginPw]
+  }
+  loginPw.form = strippedLoginForm
+
+  const loginRun = setupRoute("/login", [strippedLoginForm, loginPw])
+  const loginReport = await loginRun.flush()
+  assert.ok(loginReport.inlineHandlers?.includes("form:password[missing-crypto-hook]"))
+
+  const captureSubmit = loginRun.docListeners.get("submit")?.find((l) => l.capture === true)?.fn
+  assert.equal(typeof captureSubmit, "function", "capture-phase auth crypto-hook submit guard must be attached")
+  let blocked = false
+  captureSubmit({
+    target: strippedLoginForm,
+    preventDefault() {
+      blocked = true
+    },
+    stopImmediatePropagation() {}
+  })
+  assert.equal(blocked, true)
+  assert.equal(loginPw.disabled, true)
+  assert.equal(loginPw.value, "")
+  assert.equal(loginRun.appended.length, 1)
+
+  // 2. Legitimate /register form with phx-hook="RegisterVault" passes and is NOT blocked on submit
+  const regPw = {
+    nodeName: "INPUT",
+    type: "password",
+    value: "strong-pw",
+    disabled: false,
+    attributes: [{ name: "type", value: "password" }]
+  }
+  const legitRegForm = {
+    nodeName: "FORM",
+    attributes: [
+      { name: "action", value: "/register" },
+      { name: "phx-hook", value: "RegisterVault" }
+    ],
+    getAttribute: (k) => (k === "action" ? "/register" : k === "phx-hook" ? "RegisterVault" : null),
+    hasAttribute: (k) => k === "action" || k === "phx-hook",
+    elements: [regPw]
+  }
+  regPw.form = legitRegForm
+  const regRun = setupRoute("/register", [legitRegForm, regPw])
+  const regReport = await regRun.flush()
+  assert.equal(regReport.inlineHandlers, undefined)
+  let regBlocked = false
+  const regCaptureSubmit = regRun.docListeners.get("submit")?.find((l) => l.capture === true)?.fn
+  regCaptureSubmit({
+    target: legitRegForm,
+    preventDefault() {
+      regBlocked = true
+    },
+    stopImmediatePropagation() {}
+  })
+  assert.equal(regBlocked, false)
+
+  // 3. CSS attribute-selector exfiltration in <style> (even with same-origin .png URL) AND inline style="..." exfil
+  const exfilStyle = {
+    nodeName: "STYLE",
+    textContent: 'input[value^="a"] { background: url("/assets/exfil-a.png"); }'
+  }
+  const inlineStyledDiv = {
+    nodeName: "DIV",
+    attributes: [
+      { name: "style", value: 'background-image: url("https://attacker.invalid/leak.png")' }
+    ]
+  }
+  const cssRun = setupRoute("/account/security", [inlineStyledDiv], [exfilStyle])
+  const cssReport = await cssRun.flush()
+  assert.ok(cssReport.inlineHandlers?.includes("style[attr-selector-exfil]"))
+  assert.ok(cssReport.unsafeUrls?.includes("https://attacker.invalid/leak.png"))
+})
+
+test("checkReport defers missing <meta name='elektrine-wasm-integrity'> only while <head> is still parsing without wasm or sensitive inputs", () => {
+  const manifest = {
+    version: "1.2.3",
+    assets: {
+      "/assets/app.js": "sha384-APP",
+      "/wasm/elektrine_wasm_bg.wasm": "sha384-WASM"
+    },
+    inline: ["sha256-THEME"]
+  }
+
+  // 1) Mid-<head> parse (readyState === "loading" && !document.body) with valid signed scripts -> pending, NOT failed
+  const pendingRes = checkReport(
+    origin,
+    {
+      tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+      inline: ["sha256-THEME"],
+      resources: [],
+      hasSensitiveInputs: false,
+      headParsing: true
+    },
+    manifest
+  )
+  assert.equal(pendingRes.status, "pending")
+  assert.deepEqual(pendingRes.problems, [])
+
+  // 2) Unauthorized inline script during headParsing STILL fails immediately
+  const badInlineRes = checkReport(
+    origin,
+    {
+      tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+      inline: ["sha256-EVIL"],
+      resources: [],
+      hasSensitiveInputs: false,
+      headParsing: true
+    },
+    manifest
+  )
+  assert.equal(badInlineRes.status, "failed")
+  assert.ok(badInlineRes.problems.some((p) => p.includes("sha256-EVIL")))
+
+  // 3) Loading WASM or showing sensitive inputs during headParsing STILL fails immediately
+  const wasmLoadedRes = checkReport(
+    origin,
+    {
+      tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+      inline: [],
+      resources: [{ url: `${origin}/wasm/elektrine_wasm_bg.wasm`, hash: "sha384-WASM" }],
+      hasSensitiveInputs: false,
+      headParsing: true
+    },
+    manifest
+  )
+  assert.equal(wasmLoadedRes.status, "failed")
+  assert.ok(
+    wasmLoadedRes.problems.includes('Page is missing required <meta name="elektrine-wasm-integrity"> tag.')
+  )
+
+  const sensitiveRes = checkReport(
+    origin,
+    {
+      tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+      inline: [],
+      resources: [],
+      hasSensitiveInputs: true,
+      headParsing: true
+    },
+    manifest
+  )
+  assert.equal(sensitiveRes.status, "failed")
+  assert.ok(
+    sensitiveRes.problems.includes('Page is missing required <meta name="elektrine-wasm-integrity"> tag.')
+  )
+
+  // 4) Once <head> finishes (headParsing omitted/false), missing meta MUST fail closed
+  const missingAfterHeadRes = checkReport(
+    origin,
+    {
+      tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+      inline: ["sha256-THEME"],
+      resources: [],
+      hasSensitiveInputs: false,
+      headParsing: false
+    },
+    manifest
+  )
+  assert.equal(missingAfterHeadRes.status, "failed")
+  assert.ok(
+    missingAfterHeadRes.problems.includes('Page is missing required <meta name="elektrine-wasm-integrity"> tag.')
+  )
+})
+
+test("verifyPage closes SW TOCTOU gap via browser-enforced <script type='importmap'> integrity and rejects disallowed importmap keys", async (t) => {
+  clearPinnedKtLogStatesForTests()
+  t.after(() => clearPinnedKtLogStatesForTests())
+
+  const swBytes = encoder.encode("// signed elektrine sw for importmap test\n")
+  const swHash = `sha384-${b64(new Uint8Array(await crypto.subtle.digest("SHA-384", swBytes)))}`
+  const assets = {
+    "/assets/app.js": "sha384-APP",
+    "/assets/chunk-lazy.js": "sha384-LAZY",
+    "/assets/extra.css": "sha384-CSS",
+    "/wasm/elektrine_wasm_bg.wasm": "sha384-WASM",
+    "/sw.js": swHash
+  }
+  const server = await buildKtManifestServer({
+    assets,
+    serviceWorkers: ["/sw.js"],
+    withReleaseSignature: true
+  })
+  const fetchImpl = async (url, init) => {
+    const parsed = new URL(url)
+    if (parsed.pathname === "/sw.js") {
+      return { ok: true, status: 200, arrayBuffer: async () => swBytes.buffer.slice(0) }
+    }
+    return server.fetchImpl(url, init)
+  }
+
+  // 1) SW-controlled dynamic JS chunk + WASM covered by verified importmap + wasm meta -> verified!
+  const closedRes = await verifyPage(
+    origin,
+    {
+      tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+      inline: [],
+      resources: [
+        { url: `${origin}/assets/chunk-lazy.js`, hash: "sha384-SW_CONTROLLED_REJECTED" },
+        { url: `${origin}/wasm/elektrine_wasm_bg.wasm`, hash: "sha384-SW_CONTROLLED_REJECTED" }
+      ],
+      wasmIntegrityMeta: { "/wasm/elektrine_wasm_bg.wasm": "sha384-WASM" },
+      importMapIntegrity: {
+        "/assets/app.js": "sha384-APP",
+        "/assets/chunk-lazy.js": "sha384-LAZY"
+      },
+      importMapIntegrityEnforced: true,
+      serviceWorkers: [`${origin}/sw.js`],
+      serviceWorkerControlled: true
+    },
+    { fetchImpl, ...server.verifyOpts }
+  )
+  assert.equal(closedRes.status, "verified")
+  assert.deepEqual(closedRes.problems, [])
+
+  // 2) Older browser without importmap integrity enforcement -> stays unverifiable_service_worker
+  const oldBrowserRes = await verifyPage(
+    origin,
+    {
+      tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+      inline: [],
+      resources: [{ url: `${origin}/assets/chunk-lazy.js`, hash: "sha384-SW_CONTROLLED_REJECTED" }],
+      wasmIntegrityMeta: { "/wasm/elektrine_wasm_bg.wasm": "sha384-WASM" },
+      importMapIntegrity: { "/assets/chunk-lazy.js": "sha384-LAZY" },
+      importMapIntegrityEnforced: false,
+      serviceWorkers: [`${origin}/sw.js`],
+      serviceWorkerControlled: true
+    },
+    { fetchImpl, ...server.verifyOpts }
+  )
+  assert.equal(oldBrowserRes.status, "unverifiable_service_worker")
+
+  // 3) Uncovered non-JS resource under SW -> stays unverifiable_service_worker
+  const uncoveredCssRes = await verifyPage(
+    origin,
+    {
+      tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+      inline: [],
+      resources: [{ url: `${origin}/assets/extra.css`, hash: "sha384-SW_CONTROLLED_REJECTED" }],
+      wasmIntegrityMeta: { "/wasm/elektrine_wasm_bg.wasm": "sha384-WASM" },
+      importMapIntegrity: { "/assets/chunk-lazy.js": "sha384-LAZY" },
+      importMapIntegrityEnforced: true,
+      serviceWorkers: [`${origin}/sw.js`],
+      serviceWorkerControlled: true
+    },
+    { fetchImpl, ...server.verifyOpts }
+  )
+  assert.equal(uncoveredCssRes.status, "unverifiable_service_worker")
+
+  // 4) Malformed importmap (e.g. containing "imports" / "scopes") or tampered integrity -> FAILS CLOSED
+  const malformedRes = await verifyPage(
+    origin,
+    {
+      tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+      inline: [],
+      resources: [],
+      wasmIntegrityMeta: { "/wasm/elektrine_wasm_bg.wasm": "sha384-WASM" },
+      importMapMalformed: true
+    },
+    { fetchImpl, ...server.verifyOpts }
+  )
+  assert.equal(malformedRes.status, "failed")
+  assert.ok(malformedRes.problems.some((p) => p.includes('type="importmap"')))
+
+  const tamperedRes = await verifyPage(
+    origin,
+    {
+      tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+      inline: [],
+      resources: [],
+      wasmIntegrityMeta: { "/wasm/elektrine_wasm_bg.wasm": "sha384-WASM" },
+      importMapIntegrity: { "/assets/chunk-lazy.js": "sha384-EVIL" },
+      importMapIntegrityEnforced: true
+    },
+    { fetchImpl, ...server.verifyOpts }
+  )
+  assert.equal(tamperedRes.status, "failed")
+  assert.ok(tamperedRes.problems.some((p) => p.includes("differs from the signed release")))
 })

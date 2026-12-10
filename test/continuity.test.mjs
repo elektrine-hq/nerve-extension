@@ -253,7 +253,7 @@ test("resolveFailoverOrigins orders backup_domains -> onion_hosts (when allowed)
   )
 })
 
-test("verifyRuntimeInvariants validates zero-log-invariants-v1 SHA-256 digest and all 4 boolean checks", () => {
+test("verifyRuntimeInvariants validates zero-log-invariants-v1 SHA-256 digest and requires hardware attestation + signature for verified", () => {
   const passing = {
     version: RUNTIME_INVARIANTS_VERSION,
     zero_writable_block_mounts: true,
@@ -268,15 +268,68 @@ test("verifyRuntimeInvariants validates zero-log-invariants-v1 SHA-256 digest an
   }
   passing.invariants_digest_hex = computeRuntimeInvariantsDigestHex(passing)
 
-  const ok = verifyRuntimeInvariants(passing)
-  assert.equal(ok.ok, true)
-  assert.equal(ok.digestValid, true)
-  assert.equal(ok.allPassed, true)
+  // Unkeyed SHA-256 without hardware attestation / signature -> NEVER "verified"
+  const unauth = verifyRuntimeInvariants(passing)
+  assert.equal(unauth.ok, false)
+  assert.equal(unauth.status, "unauthenticated_digest")
+  assert.equal(unauth.authenticated, false)
+  assert.equal(unauth.digestValid, true)
+  assert.equal(unauth.allPassed, true)
+
+  // Hardware flags set but missing signature -> still "unauthenticated_digest"
+  const noSig = verifyRuntimeInvariants(passing, {
+    sev_snp_attested: true,
+    measured_boot_uki: true
+  })
+  assert.equal(noSig.ok, false)
+  assert.equal(noSig.status, "unauthenticated_digest")
+
+  // Hardware-attested + Ed25519 signature binding invariants_digest_hex -> "verified"
+  const edKp = ed25519.keygen()
+  const sigBytes = ed25519.sign(
+    new TextEncoder().encode(`${RUNTIME_INVARIANTS_VERSION}\n${passing.invariants_digest_hex}`),
+    edKp.secretKey
+  )
+  const verified = verifyRuntimeInvariants(passing, {
+    sev_snp_attested: true,
+    measured_boot_uki: true,
+    attestation_pubkey: bytesToBase64(edKp.publicKey),
+    invariants_signature: bytesToBase64(sigBytes)
+  })
+  assert.equal(verified.ok, true)
+  assert.equal(verified.status, "verified")
+  assert.equal(verified.authenticated, true)
+  assert.equal(verified.digestValid, true)
+  assert.equal(verified.allPassed, true)
+
+  // Valid signature WITHOUT sev_snp_attested / measured_boot_uki -> still "unauthenticated_digest"
+  const noHw = verifyRuntimeInvariants(passing, {
+    sev_snp_attested: false,
+    measured_boot_uki: true,
+    attestation_pubkey: bytesToBase64(edKp.publicKey),
+    invariants_signature: bytesToBase64(sigBytes)
+  })
+  assert.equal(noHw.ok, false)
+  assert.equal(noHw.status, "unauthenticated_digest")
+
+  // Tampered signature on attested payload -> hard "failed"
+  const badSigBytes = new Uint8Array(sigBytes)
+  badSigBytes[0] ^= 0xff
+  const badSig = verifyRuntimeInvariants(passing, {
+    sev_snp_attested: true,
+    measured_boot_uki: true,
+    attestation_pubkey: bytesToBase64(edKp.publicKey),
+    invariants_signature: bytesToBase64(badSigBytes)
+  })
+  assert.equal(badSig.ok, false)
+  assert.equal(badSig.status, "failed")
+  assert.equal(badSig.reason, "invalid_attestation_signature")
 
   // Tampered digest must fail
   const tamperedDigest = { ...passing, invariants_digest_hex: "0".repeat(64) }
   const badDigest = verifyRuntimeInvariants(tamperedDigest)
   assert.equal(badDigest.ok, false)
+  assert.equal(badDigest.status, "failed")
   assert.equal(badDigest.digestValid, false)
   assert.equal(badDigest.reason, "digest_mismatch")
 
@@ -285,6 +338,7 @@ test("verifyRuntimeInvariants validates zero-log-invariants-v1 SHA-256 digest an
   forged.invariants_digest_hex = computeRuntimeInvariantsDigestHex(forged)
   const badForged = verifyRuntimeInvariants(forged)
   assert.equal(badForged.ok, false)
+  assert.equal(badForged.status, "failed")
   assert.equal(badForged.reason, "inconsistent_invariant_flags")
 
   // Honestly failing check (valid digest, one of the 4 booleans false) reports digestValid=true, ok=false
@@ -303,6 +357,7 @@ test("verifyRuntimeInvariants validates zero-log-invariants-v1 SHA-256 digest an
   failing.invariants_digest_hex = computeRuntimeInvariantsDigestHex(failing)
   const failRes = verifyRuntimeInvariants(failing)
   assert.equal(failRes.ok, false)
+  assert.equal(failRes.status, "failed")
   assert.equal(failRes.digestValid, true)
   assert.equal(failRes.allPassed, false)
   assert.equal(failRes.reason, "invariants_failed")

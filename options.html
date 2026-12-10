@@ -84,6 +84,16 @@
         </div>
       </section>
 
+      <section class="panel" id="transparencyAudit">
+        <h2>Independent transparency audit</h2>
+        <p>Verify the configured Elektrine server directly from this offline-signed extension using pinned release, KT, ML-DSA-65, and AMD SEV-SNP root keys.</p>
+        <div class="actions">
+          <button id="auditTransparencyButton" class="button secondary" type="button">Audit server</button>
+        </div>
+        <p id="auditSummary" class="help hidden" role="status" aria-live="polite"></p>
+        <ul id="auditResults" class="help hidden"></ul>
+      </section>
+
       <section class="panel">
         <h2>Connection</h2>
         <p id="connectionSummary">Not signed in on this browser yet.</p>

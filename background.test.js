@@ -1988,7 +1988,7 @@ test("background handles continuity:status and continuity:check-failover with TO
   assert.equal(hijackCheck.failoverOrigins[2].tlsSpkiSha256, spki)
 })
 
-test("background verifies UKI runtime_invariants via continuity:verify-invariants and rejects tampered digests", async () => {
+test("background verifies UKI runtime_invariants via continuity:verify-invariants, rejects unauthenticated digests as non-verified, and catches tampered digests", async () => {
   resetState()
   localValues.serverUrl = "https://elektrine.com"
 
@@ -2014,7 +2014,26 @@ test("background verifies UKI runtime_invariants via continuity:verify-invariant
 
   const clean = makeInvariants()
   const tampered = { ...clean, swap_total_kb: 1024 }
+  const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])
+  const pubB64 = Buffer.from(await crypto.subtle.exportKey("raw", kp.publicKey)).toString("base64")
+  const sigB64 = Buffer.from(
+    await crypto.subtle.sign(
+      { name: "Ed25519" },
+      kp.privateKey,
+      new TextEncoder().encode(`zero-log-invariants-v1\n${clean.invariants_digest_hex}`)
+    )
+  ).toString("base64")
 
+  const attestedSite = {
+    name: "edge-bg1",
+    sev_snp_attested: true,
+    measured_boot_uki: true,
+    attestation_pubkey: pubB64,
+    invariants_signature: sigB64,
+    runtime_invariants: clean
+  }
+
+  // 1. Mixed attested + tampered -> overall "failed"
   globalThis.fetch = async (url) => {
     if (new URL(url).pathname === "/api/edge/attestations") {
       return {
@@ -2023,7 +2042,7 @@ test("background verifies UKI runtime_invariants via continuity:verify-invariant
         json: async () => ({
           version: "edge-attestations-v1",
           sites: [
-            { name: "edge-bg1", runtime_invariants: clean },
+            attestedSite,
             { name: "edge-tampered", runtime_invariants: tampered }
           ]
         })
@@ -2040,15 +2059,49 @@ test("background verifies UKI runtime_invariants via continuity:verify-invariant
   assert.equal(liveRes.runtimeInvariants.failedNodes, 1)
   assert.equal(liveRes.runtimeInvariants.allPassed, false)
   assert.equal(liveRes.runtimeInvariants.nodes[0].ok, true)
+  assert.equal(liveRes.runtimeInvariants.nodes[0].status, "verified")
   assert.equal(liveRes.runtimeInvariants.nodes[1].ok, false)
 
-  const directClean = await sendBgMessage(
+  // 2. Unauthenticated SHA-256 only (no hardware attestation / signature) -> "unauthenticated_digest" (NEVER "verified")
+  globalThis.fetch = async (url) => {
+    if (new URL(url).pathname === "/api/edge/attestations") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: "edge-attestations-v1",
+          sites: [{ name: "edge-unsigned", runtime_invariants: clean }]
+        })
+      }
+    }
+    return { ok: false, status: 404, text: async () => "{}" }
+  }
+  const unauthRes = await sendBgMessage({ type: "continuity:verify-invariants" }, extSender)
+  assert.equal(unauthRes.ok, true)
+  assert.equal(unauthRes.runtimeInvariants.status, "unauthenticated_digest")
+  assert.equal(unauthRes.runtimeInvariants.verifiedNodes, 0)
+  assert.equal(unauthRes.runtimeInvariants.unauthenticatedNodes, 1)
+  assert.equal(unauthRes.runtimeInvariants.allPassed, false)
+  assert.equal(unauthRes.runtimeInvariants.nodes[0].status, "unauthenticated_digest")
+  assert.equal(unauthRes.runtimeInvariants.nodes[0].ok, false)
+
+  // 3. Direct message without attestation -> unauthenticated_digest; with attestation -> verified
+  const directUnauth = await sendBgMessage(
     { type: "continuity:verify-invariants", invariants: clean },
     extSender
   )
-  assert.equal(directClean.ok, true)
-  assert.equal(directClean.verification.ok, true)
-  assert.equal(directClean.verification.digestValid, true)
+  assert.equal(directUnauth.ok, true)
+  assert.equal(directUnauth.verification.ok, false)
+  assert.equal(directUnauth.verification.status, "unauthenticated_digest")
+  assert.equal(directUnauth.verification.digestValid, true)
+
+  const directAttested = await sendBgMessage(
+    { type: "continuity:verify-invariants", invariants: clean, site: attestedSite },
+    extSender
+  )
+  assert.equal(directAttested.ok, true)
+  assert.equal(directAttested.verification.ok, true)
+  assert.equal(directAttested.verification.status, "verified")
 
   const directTampered = await sendBgMessage(
     { type: "continuity:verify-invariants", invariants: tampered },
@@ -2056,4 +2109,161 @@ test("background verifies UKI runtime_invariants via continuity:verify-invariant
   )
   assert.equal(directTampered.ok, true)
   assert.equal(directTampered.verification.ok, false)
+  assert.equal(directTampered.verification.status, "failed")
+})
+
+test("background clears timeout on unverifiable_service_worker, sends reverify ping on complete, and extends timeout while verifying", async () => {
+  resetState()
+  const swOrigin = "https://elektrine-sw-timeout.test"
+  localValues.serverUrl = swOrigin
+
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  const prevSendMessage = globalThis.chrome.tabs.sendMessage
+  const activeTimers = new Map()
+  const timerDelays = []
+  const sentMessages = []
+  let nextTimerId = 1
+
+  globalThis.setTimeout = (fn, delay) => {
+    const id = nextTimerId++
+    const handle = { id, fn, delay, unref() {} }
+    activeTimers.set(id, handle)
+    timerDelays.push(delay)
+    return handle
+  }
+  globalThis.clearTimeout = (handle) => {
+    if (handle?.id) activeTimers.delete(handle.id)
+  }
+  globalThis.chrome.tabs.sendMessage = (tabId, msg, cb) => {
+    sentMessages.push({ tabId, msg })
+    cb?.({ ok: true })
+  }
+
+  try {
+    const swBytes = new TextEncoder().encode("// signed sw\n")
+    const swHash = `sha384-${bytesToBase64(new Uint8Array(await crypto.subtle.digest("SHA-384", swBytes)))}`
+    const assets = { "/assets/app.js": "sha384-GOOD", "/sw.js": swHash }
+    const manifestJson = JSON.stringify({
+      algorithm: "sha384",
+      assets,
+      format: "elektrine-frontend-manifest-v1"
+    })
+    const fpDigest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(manifestJson)))
+    const fpHex = Array.from(fpDigest, (b) => b.toString(16).padStart(2, "0")).join("")
+    const manifestFp = `manifest:${fpHex}`
+    const addrHash = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode("elektrine-kt:_frontend-manifest@elektrine.internal"))
+    )
+    const leaf = new Uint8Array(75)
+    leaf[0] = 1
+    leaf.set(addrHash, 1)
+    leaf[33] = 4
+    leaf[34] = 32
+    leaf.set(fpDigest, 35)
+    const rootBytes = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new Uint8Array([0, ...leaf]))
+    )
+    const rootB64 = bytesToBase64(rootBytes)
+    const ktKeys = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])
+    const ktPubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", ktKeys.publicKey))
+    const headMsg = new Uint8Array(68)
+    headMsg.set(new TextEncoder().encode("elektrine-kt-head-v1"), 0)
+    new DataView(headMsg.buffer).setBigUint64(20, 1n, false)
+    headMsg.set(rootBytes, 28)
+    new DataView(headMsg.buffer).setBigUint64(60, 1_700_000_000_000n, false)
+    const headSig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, ktKeys.privateKey, headMsg))
+
+    let releaseBuildFetch = null
+    const buildFetchGate = new Promise((resolve) => {
+      releaseBuildFetch = resolve
+    })
+
+    globalThis.fetch = async (url) => {
+      const p = new URL(url).pathname
+      if (p === "/.well-known/elektrine-build.json") {
+        await buildFetchGate
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            version: "1.0.0",
+            algorithm: "sha384",
+            assets,
+            inline: [],
+            kt: { address: "_frontend-manifest@elektrine.internal", fingerprint: manifestFp }
+          })
+        }
+      }
+      if (p === "/api/kt/head") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            size: 1,
+            root: rootB64,
+            timestamp: 1_700_000_000_000,
+            public_key: bytesToBase64(ktPubRaw),
+            signature: bytesToBase64(headSig)
+          })
+        }
+      }
+      if (p === "/api/kt/proof") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ leaf: bytesToBase64(leaf), position: 0, size: 1, path: [] })
+        }
+      }
+      if (p === "/sw.js") {
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => swBytes.buffer.slice(0)
+        }
+      }
+      return { ok: false, status: 404, json: async () => ({}) }
+    }
+
+    // 1. Complete event schedules 5s timer AND pings main frame with code-verify:reverify
+    listeners.onUpdated(808, { status: "loading" })
+    listeners.onUpdated(808, { status: "complete" }, { id: 808, url: `${swOrigin}/` })
+    await new Promise((r) => realSetTimeout(r, 15))
+    assert.equal(activeTimers.size, 1)
+    assert.equal(timerDelays.at(-1), 5000)
+    assert.ok(
+      sentMessages.some((m) => m.tabId === 808 && m.msg?.type === "code-verify:reverify"),
+      "tabs.onUpdated(complete) should ping main frame to re-report after subframe navigations"
+    )
+
+    // 2. Starting main-frame report replaces 5s arrival timer with 25s verifying timer
+    badges.length = 0
+    const reportPromise = sendBgMessage(
+      {
+        type: "code-verify:report",
+        report: {
+          tags: [{ url: `${swOrigin}/assets/app.js`, integrity: "sha384-GOOD" }],
+          inline: [],
+          resources: [{ url: `${swOrigin}/assets/app.js`, hash: "sha384-SW_CONTROLLED_REJECTED" }],
+          serviceWorkers: [`${swOrigin}/sw.js`],
+          serviceWorkerControlled: true
+        }
+      },
+      { url: `${swOrigin}/`, frameId: 0, tab: { id: 808, url: `${swOrigin}/` } }
+    )
+    await new Promise((r) => realSetTimeout(r, 15))
+    assert.equal(activeTimers.size, 1)
+    assert.equal(timerDelays.at(-1), 25000)
+
+    // 3. Completing as unverifiable_service_worker clears timer and sets SW warning badge (no timeout!)
+    releaseBuildFetch()
+    const swRes = await reportPromise
+    assert.equal(swRes.status, "unverifiable_service_worker")
+    assert.equal(activeTimers.size, 0, "unverifiable_service_worker must clear failsafe timer")
+    assert.equal(badges.filter((b) => b.kind === "text" && b.tabId === 808).at(-1)?.text, "SW")
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+    globalThis.clearTimeout = realClearTimeout
+    globalThis.chrome.tabs.sendMessage = prevSendMessage
+  }
 })

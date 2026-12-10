@@ -7,7 +7,7 @@ Manifest V3 browser extension for Elektrine Nerve: zero-knowledge password, pass
 - `manifest.json`: Chrome / Chromium and Firefox (MV3) extension manifest.
 - `background.js`: Service worker managing vault session lock/timeout, offline ciphertext cache, autofill routing, Engram capture, and code-verification tab badges.
 - `popup.js` / `popup.html`: Toolbar vault UI, generator, TOTP codes, search, and entry editor.
-- `options.js` / `options.html`: Connection pairing, vault timeout, theme sync, and CSV import/export.
+- `options.js` / `options.html`: Connection pairing, vault timeout, theme sync, CSV import/export, and the 1-click independent transparency audit panel (`lib/transparency_audit.js`).
 - `content.js` & `content/`: Inline autofill picker, form field detection, save/update prompts, and Engram Markdown page extraction.
 - `passkey_page.js`, `passkey_bridge.js`, `passkey.js`: WebAuthn passkey bridge and signing flow.
 - `code_verify_content.js` & `lib/code_verify.js`: Verifies Elektrine web assets against signed release manifests (Ed25519 + ML-DSA-65) and Key Transparency checkpoints.

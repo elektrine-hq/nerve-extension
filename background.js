@@ -136,6 +136,7 @@ const codeVerifyTabGeneration = new Map()
 const codeVerifyTimers = new Map()
 const CODE_VERIFY_ENABLED_TIMEOUT_MS = 15_000
 const CODE_VERIFY_COMPLETE_TIMEOUT_MS = 5_000
+const CODE_VERIFY_VERIFYING_TIMEOUT_MS = 25_000
 
 const MESSAGE_TYPES = {
   OPEN_OPTIONS: "ui:open-options",
@@ -217,7 +218,9 @@ if (chrome.tabs?.onUpdated) {
     } else if (changeInfo.status === "complete") {
       const url = changeInfo.url || tab?.url || ""
       if (url && !codeVerifyReportedTabs.has(tabId)) {
-        void scheduleCodeVerifyReportTimeout(tabId, url, CODE_VERIFY_COMPLETE_TIMEOUT_MS)
+        void scheduleCodeVerifyReportTimeout(tabId, url, CODE_VERIFY_COMPLETE_TIMEOUT_MS, {
+          requestReverify: true
+        })
       }
     }
   })
@@ -633,6 +636,11 @@ async function isElektrinePage(pageUrl) {
 
 const CODE_VERIFY_BADGES = {
   verified: { text: "OK", color: "#2e7d32", title: "Elektrine: this page runs the signed release" },
+  unverifiable_service_worker: {
+    text: "SW",
+    color: "#b45309",
+    title: "Elektrine: active Service Worker prevented direct byte verification"
+  },
   failed: { text: "!", color: "#c62828", title: "Elektrine: this page runs code that is not in the signed release" },
   invalid: { text: "!", color: "#c62828", title: "Elektrine: Key Transparency / release verification failed" },
   unconfigured: { text: "?", color: "#757575", title: "Elektrine: no release key is set, so this page is not checked" }
@@ -653,7 +661,12 @@ function resetCodeVerifyTabState(tabId) {
   codeVerifyTabGeneration.set(tabId, (codeVerifyTabGeneration.get(tabId) || 0) + 1)
 }
 
-async function scheduleCodeVerifyReportTimeout(tabId, pageUrl, delayMs) {
+async function scheduleCodeVerifyReportTimeout(
+  tabId,
+  pageUrl,
+  delayMs,
+  { replace = false, requestReverify = false } = {}
+) {
   if (!tabId || !pageUrl) return
   if (codeVerifyReportedTabs.has(tabId) || failedCodeVerifyTabs.has(tabId)) return
   const expectedGeneration = codeVerifyTabGeneration.get(tabId) || 0
@@ -663,7 +676,7 @@ async function scheduleCodeVerifyReportTimeout(tabId, pageUrl, delayMs) {
 
   const deadline = Date.now() + delayMs
   const existing = codeVerifyTimers.get(tabId)
-  if (existing && existing.deadline <= deadline) {
+  if (!replace && existing && existing.deadline <= deadline) {
     return
   }
   if (existing) {
@@ -675,6 +688,16 @@ async function scheduleCodeVerifyReportTimeout(tabId, pageUrl, delayMs) {
   }, delayMs)
   timer?.unref?.()
   codeVerifyTimers.set(tabId, { timer, deadline })
+
+  if (requestReverify) {
+    try {
+      chrome.tabs?.sendMessage?.(tabId, { type: "code-verify:reverify" }, () => {
+        void chrome.runtime.lastError
+      })
+    } catch (_err) {
+      // Best-effort prompt for already-loaded main frames after subframe navigations.
+    }
+  }
 }
 
 async function handleCodeVerifyReportTimeout(tabId, pageUrl, expectedGeneration) {
@@ -718,7 +741,36 @@ async function reportCodeVerification(sender, report) {
   const tabId = sender.tab.id
   const isMainFrame =
     typeof sender.frameId === "number" ? sender.frameId === 0 : sender.frameId === undefined
-  const result = await verifyPage(new URL(sender.url).origin, report)
+  const reportGeneration = codeVerifyTabGeneration.get(tabId) || 0
+
+  if (isMainFrame && !report?.headParsing && !codeVerifyReportedTabs.has(tabId) && !failedCodeVerifyTabs.has(tabId)) {
+    // Extend the short post-load arrival deadline while manifest/KT/PQ verification is actively in flight.
+    void scheduleCodeVerifyReportTimeout(
+      tabId,
+      sender.tab?.url || sender.url,
+      CODE_VERIFY_VERIFYING_TIMEOUT_MS,
+      { replace: true }
+    )
+  }
+
+  let result
+  try {
+    result = await verifyPage(new URL(sender.url).origin, report)
+  } catch (err) {
+    result = {
+      status: "invalid",
+      problems: [`Code verification failed: ${err?.message || "unexpected error"}`]
+    }
+  }
+
+  if ((codeVerifyTabGeneration.get(tabId) || 0) !== reportGeneration) {
+    return {
+      status: result.status,
+      problems: result.problems || [],
+      version: result.version || null
+    }
+  }
+
   const isFailure = result.status === "failed" || result.status === "invalid"
 
   if (isFailure) {
@@ -735,15 +787,24 @@ async function reportCodeVerification(sender, report) {
         // Best-effort lockdown signal to top frame.
       }
     }
-  } else if (isMainFrame && result.status === "verified") {
-    clearCodeVerifyReportTimeout(tabId)
-    codeVerifyReportedTabs.add(tabId)
-  } else if (isMainFrame && result.status === "unconfigured") {
+  } else if (
+    isMainFrame &&
+    (result.status === "verified" ||
+      result.status === "unconfigured" ||
+      result.status === "unverifiable_service_worker")
+  ) {
     clearCodeVerifyReportTimeout(tabId)
     codeVerifyReportedTabs.add(tabId)
   }
 
   const stickyFailure = failedCodeVerifyTabs.get(tabId)
+  if (!stickyFailure && result.status === "pending") {
+    return {
+      status: "pending",
+      problems: [],
+      version: result.version || null
+    }
+  }
   if (!stickyFailure && !isMainFrame) {
     // Subframe reports must never clear the main-frame timeout or set the tab's "OK" badge.
     return {
@@ -2218,6 +2279,7 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
   const sites = Array.isArray(data?.sites) ? data.sites : []
   const nodes = []
   let verifiedNodes = 0
+  let unauthenticatedNodes = 0
   let failedNodes = 0
 
   for (const site of sites) {
@@ -2226,6 +2288,8 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
       nodes.push({
         name,
         ok: false,
+        status: "missing",
+        authenticated: false,
         digestValid: false,
         allPassed: false,
         reason: "missing_runtime_invariants",
@@ -2234,15 +2298,21 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
       continue
     }
 
-    const res = verifyRuntimeInvariants(site.runtime_invariants)
-    if (res.ok) {
+    const res = verifyRuntimeInvariants(site.runtime_invariants, site)
+    if (res.status === "verified" && res.ok) {
       verifiedNodes += 1
+    } else if (res.status === "unauthenticated_digest") {
+      unauthenticatedNodes += 1
     } else {
       failedNodes += 1
     }
     nodes.push({
       name,
       ok: Boolean(res.ok),
+      status: res.status || (res.ok ? "verified" : "failed"),
+      authenticated: Boolean(res.authenticated),
+      sevSnpAttested: Boolean(res.sevSnpAttested),
+      measuredBootUki: Boolean(res.measuredBootUki),
       digestValid: Boolean(res.digestValid),
       allPassed: Boolean(res.allPassed),
       reason: res.reason || null,
@@ -2251,15 +2321,24 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
   }
 
   const status =
-    failedNodes > 0 ? "failed" : verifiedNodes > 0 ? "verified" : sites.length > 0 ? "missing" : "empty"
+    failedNodes > 0
+      ? "failed"
+      : verifiedNodes > 0 && unauthenticatedNodes === 0 && verifiedNodes === sites.length
+        ? "verified"
+        : unauthenticatedNodes > 0 || verifiedNodes > 0
+          ? "unauthenticated_digest"
+          : sites.length > 0
+            ? "missing"
+            : "empty"
 
   return {
     status,
     checkedAt,
     totalNodes: sites.length,
     verifiedNodes,
+    unauthenticatedNodes,
     failedNodes,
-    allPassed: verifiedNodes > 0 && failedNodes === 0,
+    allPassed: status === "verified" && verifiedNodes > 0 && failedNodes === 0 && unauthenticatedNodes === 0,
     nodes
   }
 }
@@ -2321,7 +2400,12 @@ async function handleContinuityCheckFailover(message = {}) {
 
 async function handleContinuityVerifyInvariants(message = {}) {
   if (message.invariants && typeof message.invariants === "object") {
-    return { verification: verifyRuntimeInvariants(message.invariants) }
+    return {
+      verification: verifyRuntimeInvariants(
+        message.invariants,
+        message.site || message.attestation || null
+      )
+    }
   }
   const origin = await resolveContinuityOrigin(message.origin)
   const runtimeInvariants = await fetchAndVerifyEdgeRuntimeInvariants(origin)

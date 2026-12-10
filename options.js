@@ -15,6 +15,7 @@ import {
 import { applyTheme } from "./lib/theme.js"
 import { clearVaultCache } from "./lib/cache.js"
 import { runtimeMessage } from "./lib/runtime.js"
+import { runNerveTransparencyAudit } from "./lib/transparency_audit.js"
 import {
   isMonarchPseudonym,
   normalizeUserId,
@@ -72,6 +73,9 @@ function captureRefs() {
   refs.connectionSummary = document.querySelector("#connectionSummary")
   refs.statusMessage = document.querySelector("#statusMessage")
   refs.passkeysEnabled = document.querySelector("#passkeysEnabled")
+  refs.auditButton = document.querySelector("#auditTransparencyButton")
+  refs.auditSummary = document.querySelector("#auditSummary")
+  refs.auditResults = document.querySelector("#auditResults")
 }
 
 function bindEvents() {
@@ -82,6 +86,7 @@ function bindEvents() {
   refs.lockButton.addEventListener("click", handleLock)
   refs.vaultTimeout.addEventListener("change", handleVaultTimeoutChange)
   refs.passkeysEnabled.addEventListener("change", handlePasskeysToggle)
+  refs.auditButton?.addEventListener("click", handleTransparencyAudit)
 }
 
 // The toolbar sign-in uses this server. A signed-in browser keeps its server
@@ -429,4 +434,40 @@ function randomHex(byteCount) {
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function handleTransparencyAudit() {
+  if (!refs.auditButton || !refs.auditSummary || !refs.auditResults) return
+  setBusy(refs.auditButton, true)
+  refs.auditSummary.classList.remove("hidden")
+  refs.auditSummary.textContent = "Running independent cryptographic audit..."
+  refs.auditResults.classList.add("hidden")
+  refs.auditResults.replaceChildren()
+
+  try {
+    const rawUrl = currentServerUrl() || "https://elektrine.com"
+    const origin = normalizeServerUrl(rawUrl)
+    const report = await runNerveTransparencyAudit(origin)
+    const { pass, warn, fail, total } = report.summary
+    refs.auditSummary.textContent =
+      fail > 0
+        ? `${fail} of ${total} checks FAILED on ${report.origin} (${pass} passed, ${warn} notes, ${report.durationMs}ms)`
+        : `Verified ${pass}/${total} checks on ${report.origin} (${warn} notes, ${report.durationMs}ms)`
+
+    for (const check of report.checks) {
+      const li = document.createElement("li")
+      li.textContent = `[${check.status.toUpperCase()}] ${check.title}: ${check.summary}`
+      refs.auditResults.appendChild(li)
+    }
+    refs.auditResults.classList.remove("hidden")
+    setStatus(
+      fail > 0 ? `Transparency audit found ${fail} failure(s).` : "Transparency audit verified.",
+      fail > 0 ? "error" : "success"
+    )
+  } catch (error) {
+    refs.auditSummary.textContent = `Audit failed: ${error?.message || String(error)}`
+    setStatus(error?.message || "Audit failed.", "error")
+  } finally {
+    setBusy(refs.auditButton, false)
+  }
 }
