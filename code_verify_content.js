@@ -971,7 +971,7 @@
   /**
    * Decodes CSS comments and backslash escapes before scanning inline `<style>`
    * blocks. Legitimate Elektrine pages only emit inline `<style>` for critical
-   * boot gradients (`critical_boot_style`) and scoped Svelte SSR rules—neither
+   * boot gradients (`critical_boot_style`) and scoped Svelte SSR rules - neither
    * uses `@import`, `url(data:/javascript:/blob:)`, cross-origin `url(...)`, or
    * non-media/font `url(...)` targets.
    */
@@ -1118,7 +1118,7 @@
       input.readOnly = true
       if (typeof input.setAttribute === "function") {
         input.setAttribute("data-elektrine-code-blocked", "true")
-        input.setAttribute("placeholder", "Disabled by Nerve — page code not signed")
+        input.setAttribute("placeholder", "Disabled by Nerve - page code not signed")
       } else if (input.dataset) {
         input.dataset.elektrineCodeBlocked = "true"
       }
@@ -1140,7 +1140,7 @@
     return (
       "Unverified page code: This page's frontend or WASM code is not signed by Elektrine" +
       detailText +
-      ". Password and unlock fields on this page have been disabled so you don't accidentally enter your password on a modified page. This can happen during an update or because of another browser extension, but it can also mean the page was tampered with (such as a compromised server or targeted attack). Your account isn't locked—try reloading in a moment. If it persists, contact support@elektrine.com."
+      ". Password and unlock fields on this page have been disabled so you don't accidentally enter your password on a modified page. This can happen during an update or because of another browser extension, but it can also mean the page was tampered with (such as a compromised server or targeted attack). Your account isn't locked; try reloading in a moment. If it persists, contact support@elektrine.com."
     )
   }
 
@@ -1296,12 +1296,12 @@
 
     const title = document.createElement("p")
     title.className = "title"
-    title.textContent = "Unverified page code — password fields disabled"
+    title.textContent = "Unverified page code - password fields disabled"
 
     const copy = document.createElement("p")
     copy.className = "copy"
     const leadText =
-      "This page's frontend or WASM code is not signed by Elektrine. Password and unlock fields on this page have been disabled so you don't accidentally enter your password on a modified page. This can happen during an update or because of another browser extension, but it can also mean the page was tampered with (such as a compromised server or targeted attack). Your account isn't locked—try reloading in a moment. If it persists, contact "
+      "This page's frontend or WASM code is not signed by Elektrine. Password and unlock fields on this page have been disabled so you don't accidentally enter your password on a modified page. This can happen during an update or because of another browser extension, but it can also mean the page was tampered with (such as a compromised server or targeted attack). Your account isn't locked; try reloading in a moment. If it persists, contact "
     copy.appendChild(
       document.createTextNode
         ? document.createTextNode(leadText)

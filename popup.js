@@ -1924,7 +1924,7 @@ async function runAction(action, target) {
         renderContinuityBanner()
         if (state.status === "ready" && state.tab === "settings" && !state.page) render()
         if (res?.failoverActive) {
-          showToast(res.error || "Primary failed verification — failover mirrors ready", "error")
+          showToast(res.error || "Primary failed verification - failover mirrors ready", "error")
         } else if (res?.status === "verified") {
           showToast(`Continuity verified (#${res.sequence}${res.pqVerified ? " · PQ" : ""})`)
         } else {
