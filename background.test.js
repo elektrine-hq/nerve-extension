@@ -349,12 +349,28 @@ test("background savePendingEntry preserves existing metadata/extras/passkeys an
   )
   assert.equal(rec.recorded, true)
 
+  const dashboardSender = {
+    url: "https://acme.example.com/dashboard",
+    tab: { id: 21, url: "https://acme.example.com/dashboard" }
+  }
+  const resolved = await sendBgMessage(
+    {
+      type: "nerve:resolve-pending-save",
+      page: { url: "https://acme.example.com/dashboard", hasVisiblePasswordField: false }
+    },
+    dashboardSender
+  )
+  assert.equal(resolved.ok, true)
+  assert.equal(resolved.status, "prompt")
+  assert.equal(resolved.pending.mode, "update")
+  assert.equal(resolved.pending.entryId, 77)
+
   const saved = await sendBgMessage(
     {
       type: "nerve:save-pending",
       payload: { entryId: 77, title: "Acme Cloud", username: "ada", website: "https://acme.example.com" }
     },
-    tabSender
+    dashboardSender
   )
   assert.equal(saved.ok, true)
   assert.equal(saved.mode, "update")
@@ -2266,4 +2282,322 @@ test("background clears timeout on unverifiable_service_worker, sends reverify p
     globalThis.clearTimeout = realClearTimeout
     globalThis.chrome.tabs.sendMessage = prevSendMessage
   }
+})
+
+test("M3: RECORD_SUBMISSION, RESOLVE_PENDING_SAVE, and SAVE_PENDING bind strictly to sender.url origin and matchedEntryId", async () => {
+  resetState()
+  const mdk = crypto.getRandomValues(new Uint8Array(32))
+  const key = await deriveFeatureKey(mdk, "nerve")
+  const userId = 909
+
+  const victimEntry = await sealItem(key, {
+    public_id: crypto.randomUUID(),
+    revision: 2,
+    user_id: userId,
+    metadata: {
+      type: "login",
+      title: "Victim Bank",
+      login_username: "alice",
+      website: "https://bank.example.com"
+    },
+    password: "real-bank-password",
+    notes: "victim-notes",
+    extras: {},
+    passkeys: []
+  })
+
+  const evilEntry = await sealItem(key, {
+    public_id: crypto.randomUUID(),
+    revision: 1,
+    user_id: userId,
+    metadata: {
+      type: "login",
+      title: "Evil Site",
+      login_username: "mallory",
+      website: "https://evil.example.com"
+    },
+    password: "old-evil-password",
+    notes: "",
+    extras: {},
+    passkeys: []
+  })
+
+  localValues.serverUrl = "https://elektrine.test"
+  localValues.apiToken = "ekt_valid"
+  localValues.userId = userId
+  localValues.neverSaveHosts = ["never.example.com"]
+  sessionValues.vaultSession = { mdk: bytesToBase64(mdk), expiresAt: null }
+
+  const writes = []
+  globalThis.fetch = async (url, options = {}) => {
+    const path = new URL(url).pathname
+    if (path === "/api/ext/v1/nerve/entries" && (!options.method || options.method === "GET")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: {
+            user_id: userId,
+            master_configured: true,
+            encryption_enabled: true,
+            entries: [
+              { id: 101, user_id: userId, ...victimEntry },
+              { id: 202, user_id: userId, ...evilEntry }
+            ]
+          }
+        })
+      }
+    }
+    if (path === "/api/ext/v1/nerve/entries" && options.method === "POST") {
+      const body = JSON.parse(options.body).entry
+      writes.push({ method: "POST", body })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ data: { entry: { id: 303, user_id: userId, ...body } } })
+      }
+    }
+    if (path.startsWith("/api/ext/v1/nerve/entries/") && options.method === "PUT") {
+      const id = Number(path.split("/").pop())
+      const body = JSON.parse(options.body).entry
+      writes.push({ method: "PUT", id, body })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ data: { entry: { id, user_id: userId, ...body } } })
+      }
+    }
+    throw new Error(`Unexpected request: ${options.method || "GET"} ${path}`)
+  }
+
+  // 1. RECORD_SUBMISSION checks isElektrinePage and neverSaveHost against authoritative sender.url
+  const elektrineRec = await sendBgMessage(
+    {
+      type: "nerve:record-submission",
+      payload: {
+        submitUrl: "https://not-elektrine.example/signup",
+        website: "https://not-elektrine.example",
+        username: "ada",
+        password: "secret",
+        newPassword: true
+      }
+    },
+    { url: "https://elektrine.test/register", tab: { id: 40, url: "https://elektrine.test/register" } }
+  )
+  assert.equal(elektrineRec.recorded, false)
+
+  const neverSaveRec = await sendBgMessage(
+    {
+      type: "nerve:record-submission",
+      payload: {
+        submitUrl: "https://other.example/login",
+        website: "https://other.example",
+        username: "ada",
+        password: "secret"
+      }
+    },
+    { url: "https://never.example.com/login", tab: { id: 41, url: "https://never.example.com/login" } }
+  )
+  assert.equal(neverSaveRec.recorded, false)
+
+  // 2. RECORD_SUBMISSION ignores spoofed submitUrl/website and binds strictly to sender.url origin
+  const evilLoginSender = {
+    url: "https://evil.example.com/login",
+    tab: { id: 42, url: "https://evil.example.com/login" }
+  }
+  const spoofRec = await sendBgMessage(
+    {
+      type: "nerve:record-submission",
+      payload: {
+        submitUrl: "https://bank.example.com/login",
+        website: "https://bank.example.com",
+        username: "mallory",
+        password: "evil-new-password"
+      }
+    },
+    evilLoginSender
+  )
+  assert.equal(spoofRec.recorded, true)
+
+  // Attempting to save from a different origin must fail closed
+  const crossOriginSave = await sendBgMessage(
+    {
+      type: "nerve:save-pending",
+      payload: { title: "Spoof", username: "mallory", website: "https://bank.example.com" }
+    },
+    { url: "https://bank.example.com/dashboard", tab: { id: 42, url: "https://bank.example.com/dashboard" } }
+  )
+  assert.equal(crossOriginSave.ok, false)
+  assert.match(crossOriginSave.error, /does not match the current site/)
+
+  // Attempting to overwrite victim entry 101 before resolvePendingSave fails closed
+  const evilHomeSender = {
+    url: "https://evil.example.com/home",
+    tab: { id: 42, url: "https://evil.example.com/home" }
+  }
+  const unverifiedUpdate = await sendBgMessage(
+    {
+      type: "nerve:save-pending",
+      payload: { entryId: 101, title: "Hijacked", username: "mallory", website: "https://bank.example.com" }
+    },
+    evilHomeSender
+  )
+  assert.equal(unverifiedUpdate.ok, false)
+  assert.match(unverifiedUpdate.error, /not saved for the current site/)
+
+  // Resolve pending save on evil.example.com -> binds matchedEntryId = 202 (never 101)
+  const resolved = await sendBgMessage(
+    {
+      type: "nerve:resolve-pending-save",
+      page: { url: "https://bank.example.com/dashboard", hasVisiblePasswordField: false }
+    },
+    evilHomeSender
+  )
+  assert.equal(resolved.ok, true)
+  assert.equal(resolved.status, "prompt")
+  assert.equal(resolved.pending.entryId, 202)
+  assert.equal(resolved.pending.website, "https://evil.example.com")
+
+  // Still cannot overwrite victim entry 101 even after resolving on evil.example.com
+  const wrongEntryUpdate = await sendBgMessage(
+    {
+      type: "nerve:save-pending",
+      payload: { entryId: 101, title: "Hijacked", username: "mallory", website: "https://bank.example.com" }
+    },
+    evilHomeSender
+  )
+  assert.equal(wrongEntryUpdate.ok, false)
+  assert.match(wrongEntryUpdate.error, /not saved for the current site/)
+  assert.equal(writes.length, 0)
+
+  // Updating matched entry 202 ignores spoofed payload.website and preserves previous.entry.website
+  const legitUpdate = await sendBgMessage(
+    {
+      type: "nerve:save-pending",
+      payload: { entryId: 202, title: "Evil Site", username: "mallory", website: "https://bank.example.com" }
+    },
+    evilHomeSender
+  )
+  assert.equal(legitUpdate.ok, true)
+  assert.equal(legitUpdate.mode, "update")
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].id, 202)
+  const updatedMeta = await openMetadata({ ...writes[0].body, user_id: userId }, key, userId)
+  assert.equal(updatedMeta.website, "https://evil.example.com")
+
+  // New save on fresh origin constrains website to pending.origin despite spoofed payload.website
+  const freshSender = {
+    url: "https://fresh.example.com/signup",
+    tab: { id: 43, url: "https://fresh.example.com/signup" }
+  }
+  await sendBgMessage(
+    {
+      type: "nerve:record-submission",
+      payload: {
+        submitUrl: "https://bank.example.com/signup",
+        website: "https://bank.example.com",
+        username: "newuser",
+        password: "fresh-password"
+      }
+    },
+    freshSender
+  )
+  const freshSave = await sendBgMessage(
+    {
+      type: "nerve:save-pending",
+      payload: { title: "Fresh", username: "newuser", website: "https://bank.example.com" }
+    },
+    freshSender
+  )
+  assert.equal(freshSave.ok, true)
+  assert.equal(freshSave.mode, "save")
+  assert.equal(writes.length, 2)
+  assert.equal(writes[1].method, "POST")
+  const createdMeta = await openMetadata({ ...writes[1].body, user_id: userId }, key, userId)
+  assert.equal(createdMeta.website, "https://fresh.example.com")
+})
+
+test("L6: FILL_ENTRY and RESOLVE_STAGED_FILL never expose decrypted notes to content scripts", async () => {
+  resetState()
+  const mdk = crypto.getRandomValues(new Uint8Array(32))
+  const key = await deriveFeatureKey(mdk, "nerve")
+  const userId = 910
+
+  const entry = await sealItem(key, {
+    public_id: crypto.randomUUID(),
+    revision: 1,
+    user_id: userId,
+    metadata: {
+      type: "login",
+      title: "Vaulted Account",
+      login_username: "ada",
+      website: "https://app.example.com"
+    },
+    password: "top-secret-password",
+    notes: "recovery-codes-and-private-seed-phrase",
+    extras: {},
+    passkeys: []
+  })
+
+  localValues.serverUrl = "https://elektrine.test"
+  localValues.apiToken = "ekt_valid"
+  localValues.userId = userId
+  sessionValues.vaultSession = { mdk: bytesToBase64(mdk), expiresAt: null }
+
+  globalThis.fetch = async (url) => {
+    const path = new URL(url).pathname
+    if (path === "/api/ext/v1/nerve/entries") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: {
+            user_id: userId,
+            master_configured: true,
+            encryption_enabled: true,
+            entries: [{ id: 501, user_id: userId, ...entry }]
+          }
+        })
+      }
+    }
+    throw new Error(`Unexpected request: ${path}`)
+  }
+
+  const pageSender = {
+    url: "https://app.example.com/login",
+    tab: { id: 55, url: "https://app.example.com/login" }
+  }
+
+  const fillRes = await sendBgMessage(
+    { type: "nerve:fill-entry", entryId: 501, pageUrl: "https://app.example.com/login" },
+    pageSender
+  )
+  assert.equal(fillRes.ok, true)
+  assert.deepEqual(fillRes.credentials, {
+    username: "ada",
+    password: "top-secret-password"
+  })
+  assert.equal(Object.hasOwn(fillRes.credentials, "notes"), false)
+
+  const stageRes = await sendBgMessage(
+    { type: "nerve:stage-entry-fill", payload: { entryId: 501 } },
+    pageSender
+  )
+  assert.equal(stageRes.ok, true)
+  assert.equal(stageRes.staged, true)
+
+  const stagedRes = await sendBgMessage(
+    {
+      type: "nerve:resolve-staged-fill",
+      page: { url: "https://app.example.com/login", hasVisiblePasswordField: true }
+    },
+    pageSender
+  )
+  assert.equal(stagedRes.ok, true)
+  assert.equal(stagedRes.status, "ready")
+  assert.deepEqual(stagedRes.credentials, {
+    username: "ada",
+    password: "top-secret-password"
+  })
+  assert.equal(Object.hasOwn(stagedRes.credentials, "notes"), false)
 })

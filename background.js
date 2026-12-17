@@ -91,7 +91,7 @@ import {
   defaultTitle,
   hostsRelated
 } from "./lib/entry_match.js"
-import { originFromUrl, safeHost, webHost } from "./lib/url.js"
+import { safeHost, webHost } from "./lib/url.js"
 import { clearClipboard } from "./lib/clipboard_clear.js"
 import { clearPin, pinStatus, restorePin, setPin, unlockWithPin } from "./lib/pin.js"
 import {
@@ -349,15 +349,15 @@ async function handleMessage(message, sender) {
 
     case MESSAGE_TYPES.RECORD_SUBMISSION:
       assertContentScriptSender(sender)
-      return recordSubmission(sender.tab?.id, message.payload)
+      return recordSubmission(sender, message.payload)
 
     case MESSAGE_TYPES.RESOLVE_PENDING_SAVE:
       assertContentScriptSender(sender)
-      return resolvePendingSave(sender.tab?.id, message.page)
+      return resolvePendingSave(sender, message.page)
 
     case MESSAGE_TYPES.SAVE_PENDING:
       assertContentScriptSender(sender)
-      return savePendingEntry(sender.tab?.id, message.payload || {})
+      return savePendingEntry(sender, message.payload || {})
 
     case MESSAGE_TYPES.DISMISS_PENDING_SAVE:
       assertContentScriptSender(sender)
@@ -1225,25 +1225,29 @@ async function generatePassword(pageUrl) {
   return { allowed: true, password }
 }
 
-async function recordSubmission(tabId, payload) {
-  if (!tabId || !payload?.password || payload.skipSave) {
+async function recordSubmission(sender, payload) {
+  const tabId = sender?.tab?.id
+  const bound = parseStrictWebOrigin(sender?.url)
+  if (!tabId || !bound || !payload?.password || payload.skipSave) {
     return { recorded: false }
   }
 
-  if (payload.newPassword && (await isElektrinePage(payload.submitUrl))) {
+  if (payload.newPassword && (await isElektrinePage(bound.url))) {
     return { recorded: false }
   }
 
-  if (await neverSaveHost(payload.submitUrl)) {
+  if (await neverSaveHost(bound.url)) {
     return { recorded: false }
   }
 
   await setPendingSave(tabId, {
-    submitUrl: payload.submitUrl,
-    website: payload.website,
-    username: payload.username || "",
+    submitUrl: bound.url,
+    origin: bound.origin,
+    website: bound.origin,
+    username: typeof payload.username === "string" ? payload.username : "",
     password: payload.password,
-    pageTitle: payload.pageTitle || "",
+    pageTitle: typeof payload.pageTitle === "string" ? payload.pageTitle : "",
+    matchedEntryId: null,
     recordedAt: Date.now()
   })
 
@@ -1393,7 +1397,13 @@ async function resolveStagedFill(sender, page) {
   }
 }
 
-async function resolvePendingSave(tabId, page) {
+async function resolvePendingSave(sender, page) {
+  const tabId = sender?.tab?.id
+  const current = parseStrictWebOrigin(sender?.url)
+  if (!tabId || !current) {
+    return { status: "none" }
+  }
+
   const pending = await getPendingSave(tabId)
 
   if (!pending) {
@@ -1405,36 +1415,86 @@ async function resolvePendingSave(tabId, page) {
     return { status: "none" }
   }
 
-  if (await neverSaveHost(pending.submitUrl)) {
+  const pendingBound =
+    parseStrictWebOrigin(pending.origin) || parseStrictWebOrigin(pending.submitUrl || pending.website)
+  if (!pendingBound) {
     await clearPendingSave(tabId)
     return { status: "none" }
   }
 
-  if (!shouldPromptForPendingSave(pending, page)) {
+  if (current.origin !== pendingBound.origin) {
+    return { status: "none" }
+  }
+
+  if (await neverSaveHost(pendingBound.url)) {
+    await clearPendingSave(tabId)
+    return { status: "none" }
+  }
+
+  const authoritativePage = {
+    ...(page && typeof page === "object" ? page : {}),
+    url: current.url
+  }
+
+  if (!shouldPromptForPendingSave(pending, authoritativePage)) {
     return { status: "none" }
   }
 
   const session = await getNerveSession()
-  const existingEntry = findExistingEntry(session.entries, pending)
+  const verifiedEntries =
+    session.status === "ready"
+      ? session.entries.filter(
+          (entry) => entry.metadataVerified === true && entryAllowedForPage(entry, current.url)
+        )
+      : []
+  const existingEntry = findExistingEntry(verifiedEntries, {
+    ...pending,
+    submitUrl: pendingBound.url,
+    website: pendingBound.origin
+  })
+  const matchedEntryId = existingEntry?.id ?? null
+
+  await setPendingSave(tabId, {
+    ...pending,
+    origin: pendingBound.origin,
+    website: pendingBound.origin,
+    matchedEntryId
+  })
 
   return {
     status: "prompt",
     nerveStatus: session.status,
     pending: {
       mode: existingEntry ? "update" : "save",
-      entryId: existingEntry?.id || null,
+      entryId: matchedEntryId,
       title: existingEntry?.title || defaultTitle(pending),
       username: pending.username || existingEntry?.login_username || "",
-      website: pending.website || existingEntry?.website || originFromUrl(pending.submitUrl)
+      website: existingEntry?.website || pendingBound.origin
     }
   }
 }
 
-async function savePendingEntry(tabId, payload) {
+async function savePendingEntry(sender, payload) {
+  const tabId = sender?.tab?.id
+  const bound = parseStrictWebOrigin(sender?.url)
+  if (!tabId || !bound) {
+    throw new Error("Message is not allowed from this sender.")
+  }
+
   const pending = await getPendingSave(tabId)
 
   if (!pending) {
     throw new Error("There is no pending login to save.")
+  }
+
+  if (pending.recordedAt && Date.now() - pending.recordedAt > PENDING_SAVE_EXPIRY_MS) {
+    await clearPendingSave(tabId)
+    throw new Error("There is no pending login to save.")
+  }
+
+  const pendingOrigin = parseStrictWebOrigin(pending.origin)?.origin || ""
+  if (!pendingOrigin || bound.origin !== pendingOrigin) {
+    throw new Error("This pending login does not match the current site.")
   }
 
   const session = await getNerveSession()
@@ -1444,10 +1504,24 @@ async function savePendingEntry(tabId, payload) {
   }
 
   const userId = await resolveUserId(session.settings, session.userId)
+  const hasEntryId =
+    payload.entryId !== undefined && payload.entryId !== null && payload.entryId !== ""
   let result
 
-  if (payload.entryId) {
+  if (hasEntryId) {
+    if (pending.matchedEntryId == null || payload.entryId !== pending.matchedEntryId) {
+      throw new Error("This nerve entry is not saved for the current site.")
+    }
+
     const previous = await loadItem(session.settings, session.key, payload.entryId)
+    if (
+      !previous?.entry ||
+      previous.entry.metadataVerified !== true ||
+      !entryAllowedForPage(previous.entry, bound.url)
+    ) {
+      throw new Error("This nerve entry is not saved for the current site.")
+    }
+
     const nextMetadata = {
       ...previous.meta,
       type: previous.meta?.type || "login",
@@ -1458,13 +1532,7 @@ async function savePendingEntry(tabId, payload) {
         previous.entry.login_username ||
         ""
       ).trim(),
-      website: (
-        payload.website ||
-        pending.website ||
-        previous.entry.website ||
-        originFromUrl(pending.submitUrl) ||
-        ""
-      ).trim()
+      website: (previous.entry.website || pendingOrigin).trim()
     }
 
     result = await saveItem(
@@ -1485,7 +1553,7 @@ async function savePendingEntry(tabId, payload) {
       type: "login",
       title: (payload.title || defaultTitle(pending)).trim(),
       login_username: (payload.username || pending.username || "").trim(),
-      website: (payload.website || pending.website || originFromUrl(pending.submitUrl) || "").trim()
+      website: pendingOrigin
     }
 
     result = await saveItem(session.settings, session.key, {
@@ -1502,7 +1570,7 @@ async function savePendingEntry(tabId, payload) {
 
   return {
     status: "saved",
-    mode: payload.entryId ? "update" : "save",
+    mode: hasEntryId ? "update" : "save",
     entry: result.entry
   }
 }
@@ -1521,8 +1589,7 @@ async function loadEntryCredentials(session, entryId, pageUrl = "", expectedPubl
 
   return {
     username: item.entry.login_username || "",
-    password: item.password || "",
-    notes: item.notes || ""
+    password: item.password || ""
   }
 }
 

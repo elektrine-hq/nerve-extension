@@ -1227,9 +1227,9 @@ function generatorView() {
                </div>
              </div>
              <div class="option-list">
-               ${toggle("uppercase", "Uppercase A–Z")}
-               ${toggle("lowercase", "Lowercase a–z")}
-               ${toggle("digits", "Numbers 0–9")}
+               ${toggle("uppercase", "Uppercase A-Z")}
+               ${toggle("lowercase", "Lowercase a-z")}
+               ${toggle("digits", "Numbers 0-9")}
                ${toggle("symbols", "Symbols !@#$%")}
                ${toggle("avoidAmbiguous", "Avoid look-alikes (I, l, 1, O, 0)", false)}
              </div>`
@@ -1456,7 +1456,7 @@ function healthView() {
       <div class="stats">
         <div class="stat ${weak.length ? "bad" : ""}"><strong>${weak.length}</strong><span>Weak</span></div>
         <div class="stat ${reused.size ? "bad" : ""}"><strong>${reused.size}</strong><span>Reused</span></div>
-        <div class="stat ${exposed.length ? "bad" : ""}"><strong>${health.breachChecked ? exposed.length : "–"}</strong><span>Exposed</span></div>
+        <div class="stat ${exposed.length ? "bad" : ""}"><strong>${health.breachChecked ? exposed.length : "-"}</strong><span>Exposed</span></div>
       </div>
 
       <section class="section">
