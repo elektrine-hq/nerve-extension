@@ -284,43 +284,113 @@ test("verifyRuntimeInvariants validates zero-log-invariants-v1 SHA-256 digest an
   assert.equal(noSig.ok, false)
   assert.equal(noSig.status, "unauthenticated_digest")
 
-  // Hardware-attested + Ed25519 signature binding invariants_digest_hex -> "verified"
+  // Hardware flags set + self-supplied untrusted pubkey -> MUST NEVER be "verified"!
   const edKp = ed25519.keygen()
   const sigBytes = ed25519.sign(
     new TextEncoder().encode(`${RUNTIME_INVARIANTS_VERSION}\n${passing.invariants_digest_hex}`),
     edKp.secretKey
   )
-  const verified = verifyRuntimeInvariants(passing, {
+  const selfSignedUntrusted = verifyRuntimeInvariants(passing, {
     sev_snp_attested: true,
     measured_boot_uki: true,
     attestation_pubkey: bytesToBase64(edKp.publicKey),
     invariants_signature: bytesToBase64(sigBytes)
   })
+  assert.equal(selfSignedUntrusted.ok, false)
+  assert.equal(selfSignedUntrusted.status, "unauthenticated_digest")
+  assert.equal(selfSignedUntrusted.authenticated, false)
+  assert.equal(selfSignedUntrusted.reason, "unauthenticated_untrusted_key")
+
+  // Pinned key WITHOUT verified hardware proof (only raw JSON booleans) -> still "unauthenticated_digest"
+  const pinnedNoHwProof = verifyRuntimeInvariants(
+    passing,
+    {
+      sev_snp_attested: true,
+      measured_boot_uki: true,
+      attestation_pubkey: bytesToBase64(edKp.publicKey),
+      invariants_signature: bytesToBase64(sigBytes)
+    },
+    { trustedAttestationKeys: [bytesToBase64(edKp.publicKey)] }
+  )
+  assert.equal(pinnedNoHwProof.ok, false)
+  assert.equal(pinnedNoHwProof.status, "unauthenticated_digest")
+  assert.equal(pinnedNoHwProof.authenticated, false)
+  assert.equal(pinnedNoHwProof.reason, "unauthenticated_no_hardware_attestation")
+
+  // Verified hardware proof + pinned key + canonical Ed25519 signature -> "verified"
+  const verified = verifyRuntimeInvariants(
+    passing,
+    {
+      sev_snp_attested: true,
+      measured_boot_uki: true,
+      attestation_pubkey: bytesToBase64(edKp.publicKey),
+      invariants_signature: bytesToBase64(sigBytes)
+    },
+    {
+      trustedAttestationKeys: [bytesToBase64(edKp.publicKey)],
+      verifiedHardwareAttestation: true
+    }
+  )
   assert.equal(verified.ok, true)
   assert.equal(verified.status, "verified")
   assert.equal(verified.authenticated, true)
   assert.equal(verified.digestValid, true)
   assert.equal(verified.allPassed, true)
 
+  // Arbitrary substring invariants_signed_payload MUST be rejected even with trusted key + verified hardware
+  const arbitraryPayload = `not-canonical-context ${passing.invariants_digest_hex} trailing-data`
+  const arbitrarySig = ed25519.sign(new TextEncoder().encode(arbitraryPayload), edKp.secretKey)
+  const substringAttack = verifyRuntimeInvariants(
+    passing,
+    {
+      sev_snp_attested: true,
+      measured_boot_uki: true,
+      attestation_pubkey: bytesToBase64(edKp.publicKey),
+      invariants_signed_payload: arbitraryPayload,
+      invariants_signature: bytesToBase64(arbitrarySig)
+    },
+    {
+      trustedAttestationKeys: [bytesToBase64(edKp.publicKey)],
+      verifiedHardwareAttestation: true
+    }
+  )
+  assert.equal(substringAttack.ok, false)
+  assert.equal(substringAttack.status, "failed")
+  assert.equal(substringAttack.reason, "invalid_attestation_signature")
+
   // Valid signature WITHOUT sev_snp_attested / measured_boot_uki -> still "unauthenticated_digest"
-  const noHw = verifyRuntimeInvariants(passing, {
-    sev_snp_attested: false,
-    measured_boot_uki: true,
-    attestation_pubkey: bytesToBase64(edKp.publicKey),
-    invariants_signature: bytesToBase64(sigBytes)
-  })
+  const noHw = verifyRuntimeInvariants(
+    passing,
+    {
+      sev_snp_attested: false,
+      measured_boot_uki: true,
+      attestation_pubkey: bytesToBase64(edKp.publicKey),
+      invariants_signature: bytesToBase64(sigBytes)
+    },
+    {
+      trustedAttestationKeys: [bytesToBase64(edKp.publicKey)],
+      verifiedHardwareAttestation: true
+    }
+  )
   assert.equal(noHw.ok, false)
   assert.equal(noHw.status, "unauthenticated_digest")
 
   // Tampered signature on attested payload -> hard "failed"
   const badSigBytes = new Uint8Array(sigBytes)
   badSigBytes[0] ^= 0xff
-  const badSig = verifyRuntimeInvariants(passing, {
-    sev_snp_attested: true,
-    measured_boot_uki: true,
-    attestation_pubkey: bytesToBase64(edKp.publicKey),
-    invariants_signature: bytesToBase64(badSigBytes)
-  })
+  const badSig = verifyRuntimeInvariants(
+    passing,
+    {
+      sev_snp_attested: true,
+      measured_boot_uki: true,
+      attestation_pubkey: bytesToBase64(edKp.publicKey),
+      invariants_signature: bytesToBase64(badSigBytes)
+    },
+    {
+      trustedAttestationKeys: [bytesToBase64(edKp.publicKey)],
+      verifiedHardwareAttestation: true
+    }
+  )
   assert.equal(badSig.ok, false)
   assert.equal(badSig.status, "failed")
   assert.equal(badSig.reason, "invalid_attestation_signature")
@@ -395,4 +465,33 @@ test("verifyContinuityManifest fails closed when trustedEd25519Keys or trustedPq
   })
   assert.equal(emptyPq.ok, false)
   assert.equal(emptyPq.reason, "no_trusted_pq_signers")
+})
+
+test("verifyContinuityManifest blocks first-use PQ downgrade when trustedPqKeys are pinned and rejects online KT_LOG_PUBLIC_KEY", async () => {
+  const { KT_LOG_PUBLIC_KEY } = await import("../lib/release_key.js")
+  const edKp = ed25519.keygen()
+  const pqKp = mlDsaKeygen()
+
+  // 1. First use (no prior TOFU pin) with non-empty trustedPqKeys MUST reject classical-only manifest
+  const classicalFirstUse = signTestManifest(makeUnsignedManifest({ sequence: 1 }), edKp, null)
+  const firstUseDowngrade = verifyContinuityManifest(classicalFirstUse, {
+    nowMs: FIXED_NOW_MS,
+    trustedEd25519Keys: [bytesToBase64(edKp.publicKey)],
+    trustedPqKeys: [bytesToBase64(pqKp.publicKey)]
+  })
+  assert.equal(firstUseDowngrade.ok, false)
+  assert.equal(firstUseDowngrade.reason, "pq_downgrade_detected")
+
+  // 2. Online KT_LOG_PUBLIC_KEY must NOT be accepted as a continuity manifest signer on official origins
+  const fakeKtSigned = {
+    ...makeUnsignedManifest({ sequence: 1 }),
+    signed_by: KT_LOG_PUBLIC_KEY,
+    ed25519_sig: bytesToBase64(new Uint8Array(64).fill(1))
+  }
+  const ktSignerRes = verifyContinuityManifest(fakeKtSigned, {
+    nowMs: FIXED_NOW_MS,
+    origin: "https://elektrine.com"
+  })
+  assert.equal(ktSignerRes.ok, false)
+  assert.equal(ktSignerRes.reason, "untrusted_signer")
 })

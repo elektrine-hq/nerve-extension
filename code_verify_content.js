@@ -111,7 +111,7 @@
   ]
   const CSS_ATTR_EXFIL_SELECTOR_RE =
     /(?:input\s*\[\s*value\b|\[\s*value\s*(?:\^=|\$=|\*=|~=|!=|=))/i
-  const CSS_URL_CALL_RE = /\burl\s*\(/i
+  const CSS_URL_CALL_RE = /(?:\burl|(?:^|[^a-z0-9_])(?:-webkit-)?image-set)\s*\(/i
   const DEBOUNCE_MS = 200
   const MAX_SCHEDULE_WAIT_MS = 500
 
@@ -651,6 +651,17 @@
       }
     }
 
+    // Password reset LiveView wraps the form in an ancestor `phx-hook="RecoveryPhraseReset"`.
+    if (routePath === "/password/reset" || routePath.startsWith("/password/reset/")) {
+      let ancestor = form?.parentElement || form?.parentNode || null
+      while (ancestor && ancestor !== document && ancestor !== document.documentElement) {
+        const ancAttrs = ancestor.attributes ? Array.from(ancestor.attributes) : []
+        const ancHook = (elementGetAttribute(ancestor, ancAttrs, "phx-hook") || "").trim()
+        if (ancHook === "RecoveryPhraseReset") return true
+        ancestor = ancestor.parentElement || ancestor.parentNode || null
+      }
+    }
+
     return false
   }
 
@@ -778,20 +789,12 @@
         }
       }
 
-      // On /login, /register, and /account/*, every password form MUST carry its
-      // expected client-side cryptographic hook (e.g. phx-hook="SrpLogin" /
-      // "RegisterVault" / "RegisterVaultHook" / "AuthForm" or data-elektrine-crypto-form).
-      // A tampered server stripping the hook would downgrade the form into a
-      // plaintext password POST.
-      if (
-        isAuthRoute &&
-        (routePath === "/login" ||
-          routePath === "/register" ||
-          routePath.startsWith("/register/") ||
-          routePath === "/account" ||
-          routePath.startsWith("/account/")) &&
-        !formHasExpectedAuthCryptoHook(element, attrs, routePath)
-      ) {
+      // On all auth routes (/login, /register*, /account*, /password/reset*),
+      // every password form MUST carry its expected client-side cryptographic
+      // hook (e.g. phx-hook="SrpLogin" / "RegisterVault" / "RecoveryPhraseReset"
+      // or data-elektrine-crypto-form / data-srp-reset-form). A tampered server
+      // stripping the hook would downgrade the form into a plaintext password POST.
+      if (isAuthRoute && !formHasExpectedAuthCryptoHook(element, attrs, routePath)) {
         const key = "form:password[missing-crypto-hook]"
         if (!discoveredInlineHandlers.has(key)) {
           discoveredInlineHandlers.add(key)
@@ -1011,19 +1014,16 @@
       }
     }
 
-    // Match quoted, unquoted, and unclosed url(...) expressions (CSS Syntax Level 3).
-    const urlRe = /url\s*\(\s*(?:"([^"]*)"|'([^']*)'|([^)\n\r]*))/gi
-    let match
-    while ((match = urlRe.exec(normalized)) !== null) {
-      const candidate = (match[1] ?? match[2] ?? match[3] ?? "").trim()
-      if (!candidate || candidate.startsWith("#")) continue
+    const inspectCssUrlCandidate = (rawCandidate) => {
+      const candidate = String(rawCandidate || "").trim()
+      if (!candidate || candidate.startsWith("#")) return
       const stripped = stripControlAndWhitespace(candidate)
       if (UNSAFE_URL_SCHEMES.test(stripped)) {
         if (!discoveredUnsafeUrls.has(stripped)) {
           discoveredUnsafeUrls.add(stripped)
           changed = true
         }
-        continue
+        return
       }
       const resolved = resolveAttrUrl(candidate)
       if (!isSameHttpOrigin(resolved)) {
@@ -1031,7 +1031,7 @@
           discoveredUnsafeUrls.add(resolved)
           changed = true
         }
-        continue
+        return
       }
       try {
         const parsed = new URL(resolved, location.href)
@@ -1045,6 +1045,49 @@
         if (!discoveredUnsafeUrls.has(resolved)) {
           discoveredUnsafeUrls.add(resolved)
           changed = true
+        }
+      }
+    }
+
+    // Match quoted, unquoted, and unclosed url(...) expressions (CSS Syntax Level 3).
+    const urlRe = /url\s*\(\s*(?:"([^"]*)"|'([^']*)'|([^)\n\r]*))/gi
+    let match
+    while ((match = urlRe.exec(normalized)) !== null) {
+      inspectCssUrlCandidate(match[1] ?? match[2] ?? match[3] ?? "")
+    }
+
+    // Match CSS Images Level 4 image-set(...) and -webkit-image-set(...) bare string URLs.
+    const imageSetRe = /(?:^|[^a-z0-9_])(?:-webkit-)?image-set\s*\(/gi
+    let imgSetMatch
+    while ((imgSetMatch = imageSetRe.exec(normalized)) !== null) {
+      let idx = imgSetMatch.index + imgSetMatch[0].length
+      let depth = 1
+      while (idx < normalized.length && depth > 0) {
+        const ch = normalized[idx]
+        if (ch === "(") {
+          depth += 1
+          idx += 1
+        } else if (ch === ")") {
+          depth -= 1
+          idx += 1
+        } else if (ch === '"' || ch === "'") {
+          const quote = ch
+          const start = idx + 1
+          idx += 1
+          while (idx < normalized.length && normalized[idx] !== quote) {
+            idx += 1
+          }
+          const strVal = normalized.slice(start, idx)
+          if (idx < normalized.length && normalized[idx] === quote) {
+            idx += 1
+          }
+          // Only top-level strings inside image-set(...) are bare URL candidates;
+          // nested strings like type("image/webp") sit at depth >= 2.
+          if (depth === 1) {
+            inspectCssUrlCandidate(strVal)
+          }
+        } else {
+          idx += 1
         }
       }
     }
@@ -1708,9 +1751,19 @@
       if (isUnsafeScheme) {
         discoveredUnsafeUrls.add(UNSAFE_URL_SCHEMES.test(url) ? url : strippedUrl)
       }
-      if (!discoveredResources.has(url)) {
+      const existingResource = discoveredResources.get(url)
+      if (!existingResource) {
         const hash = isSameHttpOrigin(url) ? await hashUrl(url) : null
-        discoveredResources.set(url, { url, hash })
+        discoveredResources.set(url, {
+          url,
+          hash,
+          ...(initiator ? { initiatorType: initiator } : {})
+        })
+      } else if (
+        initiator &&
+        (initiator === "worker" || initiator === "sharedworker" || !existingResource.initiatorType)
+      ) {
+        existingResource.initiatorType = initiator
       }
     }
 
@@ -1743,7 +1796,9 @@
 
     const resources = []
     for (const [url, resource] of discoveredResources.entries()) {
-      if (!taggedUrls.has(url)) {
+      const isWorkerResource =
+        resource.initiatorType === "worker" || resource.initiatorType === "sharedworker"
+      if (!taggedUrls.has(url) || isWorkerResource) {
         resources.push(resource)
       }
     }
@@ -1965,13 +2020,7 @@
     if (enabledState !== true) return
     if (!event) return
     const routePath = currentRoutePathname()
-    if (
-      routePath !== "/login" &&
-      routePath !== "/register" &&
-      !routePath.startsWith("/register/") &&
-      routePath !== "/account" &&
-      !routePath.startsWith("/account/")
-    ) {
+    if (!isAuthRoutePathname(routePath)) {
       return
     }
     const form = event.target

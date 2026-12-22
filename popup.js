@@ -317,6 +317,9 @@ async function applyListing(data, syncedAt, preview) {
     (data.entries || []).map((entry) =>
       openMetadata(entry, state.key, finalUid).catch(() => ({
         ...entry,
+        metadataVerified: false,
+        website: "",
+        uris: [],
         meta: {},
         ...describeItem({ title: entry?.title || "Encrypted entry" })
       }))

@@ -759,14 +759,28 @@ test("Nerve extension supports http://*.onion URLs, Monarch pairing username dec
     }
     const engramKey = await deriveFeatureKey(mdk, "engram")
     assert.ok(capturedSource?.encrypted_content)
+    assert.ok(capturedSource?.encrypted_title)
+    assert.equal(typeof capturedSource?.rid, "string")
     const openedCapture = JSON.parse(
       await decryptValue(capturedSource.encrypted_content, engramKey, {
         field: "content",
-        purpose: "elektrine-engram-source",
-        uid: "404"
+        purpose: "engram",
+        rid: capturedSource.rid,
+        uid: 404,
+        v: 3
+      })
+    )
+    const openedTitle = JSON.parse(
+      await decryptValue(capturedSource.encrypted_title, engramKey, {
+        field: "title",
+        purpose: "engram",
+        rid: capturedSource.rid,
+        uid: 404,
+        v: 3
       })
     )
     assert.equal(openedCapture.title, "Onion Research Note")
+    assert.equal(openedTitle.title, "Onion Research Note")
     assert.equal(
       openedCapture.body,
       "Full readable text extracted from the onion research article."
@@ -1033,11 +1047,33 @@ test("background captureContextToEngram resolves userId via /api/auth/me when mi
   const openedWithUid = JSON.parse(
     await decryptValue(capturedSource.encrypted_content, engramKey, {
       field: "content",
-      purpose: "elektrine-engram-source",
-      uid: "612"
+      purpose: "engram",
+      rid: capturedSource.rid,
+      uid: 612,
+      v: 3
     })
   )
   assert.equal(openedWithUid.body, "hello world")
+  const openedTitleWithUid = JSON.parse(
+    await decryptValue(capturedSource.encrypted_title, engramKey, {
+      field: "title",
+      purpose: "engram",
+      rid: capturedSource.rid,
+      uid: 612,
+      v: 3
+    })
+  )
+  assert.equal(openedTitleWithUid.title, "Selection from Page A")
+  // Cross-field decryption must fail
+  await assert.rejects(
+    decryptValue(capturedSource.encrypted_title, engramKey, {
+      field: "content",
+      purpose: "engram",
+      rid: capturedSource.rid,
+      uid: 612,
+      v: 3
+    })
+  )
 
   // Case 2: userId unavailable -> falls back to ENGRAM_SOURCE_AAD
   delete localValues.userId
@@ -2049,7 +2085,7 @@ test("background verifies UKI runtime_invariants via continuity:verify-invariant
     runtime_invariants: clean
   }
 
-  // 1. Mixed attested + tampered -> overall "failed"
+  // 1. Mixed self-signed untrusted + tampered -> overall "failed", and self-signed node MUST be unauthenticated_digest (NOT verified)
   globalThis.fetch = async (url) => {
     if (new URL(url).pathname === "/api/edge/attestations") {
       return {
@@ -2071,12 +2107,30 @@ test("background verifies UKI runtime_invariants via continuity:verify-invariant
   assert.equal(liveRes.ok, true)
   assert.equal(liveRes.runtimeInvariants.status, "failed")
   assert.equal(liveRes.runtimeInvariants.totalNodes, 2)
-  assert.equal(liveRes.runtimeInvariants.verifiedNodes, 1)
+  assert.equal(liveRes.runtimeInvariants.verifiedNodes, 0)
+  assert.equal(liveRes.runtimeInvariants.unauthenticatedNodes, 1)
   assert.equal(liveRes.runtimeInvariants.failedNodes, 1)
   assert.equal(liveRes.runtimeInvariants.allPassed, false)
-  assert.equal(liveRes.runtimeInvariants.nodes[0].ok, true)
-  assert.equal(liveRes.runtimeInvariants.nodes[0].status, "verified")
+  assert.equal(liveRes.runtimeInvariants.nodes[0].ok, false)
+  assert.equal(liveRes.runtimeInvariants.nodes[0].status, "unauthenticated_digest")
+  assert.equal(liveRes.runtimeInvariants.nodes[0].authenticated, false)
   assert.equal(liveRes.runtimeInvariants.nodes[1].ok, false)
+
+  // With explicitly pinned/verified hardware attestation trust options -> node 0 verifies cleanly
+  const pinnedRes = await sendBgMessage(
+    {
+      type: "continuity:verify-invariants",
+      trustedAttestationKeys: [pubB64],
+      verifiedHardwareAttestation: true
+    },
+    extSender
+  )
+  assert.equal(pinnedRes.ok, true)
+  assert.equal(pinnedRes.runtimeInvariants.verifiedNodes, 1)
+  assert.equal(pinnedRes.runtimeInvariants.failedNodes, 1)
+  assert.equal(pinnedRes.runtimeInvariants.nodes[0].ok, true)
+  assert.equal(pinnedRes.runtimeInvariants.nodes[0].status, "verified")
+  assert.equal(pinnedRes.runtimeInvariants.nodes[0].authenticated, true)
 
   // 2. Unauthenticated SHA-256 only (no hardware attestation / signature) -> "unauthenticated_digest" (NEVER "verified")
   globalThis.fetch = async (url) => {
@@ -2101,7 +2155,7 @@ test("background verifies UKI runtime_invariants via continuity:verify-invariant
   assert.equal(unauthRes.runtimeInvariants.nodes[0].status, "unauthenticated_digest")
   assert.equal(unauthRes.runtimeInvariants.nodes[0].ok, false)
 
-  // 3. Direct message without attestation -> unauthenticated_digest; with attestation -> verified
+  // 3. Direct message without pinned trust -> unauthenticated_digest; with pinned key + verifiedHardwareAttestation -> verified
   const directUnauth = await sendBgMessage(
     { type: "continuity:verify-invariants", invariants: clean },
     extSender
@@ -2111,8 +2165,22 @@ test("background verifies UKI runtime_invariants via continuity:verify-invariant
   assert.equal(directUnauth.verification.status, "unauthenticated_digest")
   assert.equal(directUnauth.verification.digestValid, true)
 
-  const directAttested = await sendBgMessage(
+  const directSelfSigned = await sendBgMessage(
     { type: "continuity:verify-invariants", invariants: clean, site: attestedSite },
+    extSender
+  )
+  assert.equal(directSelfSigned.ok, true)
+  assert.equal(directSelfSigned.verification.ok, false)
+  assert.equal(directSelfSigned.verification.status, "unauthenticated_digest")
+
+  const directAttested = await sendBgMessage(
+    {
+      type: "continuity:verify-invariants",
+      invariants: clean,
+      site: attestedSite,
+      trustedAttestationKeys: [pubB64],
+      verifiedHardwareAttestation: true
+    },
     extSender
   )
   assert.equal(directAttested.ok, true)
@@ -2600,4 +2668,218 @@ test("L6: FILL_ENTRY and RESOLVE_STAGED_FILL never expose decrypted notes to con
     password: "top-secret-password"
   })
   assert.equal(Object.hasOwn(stagedRes.credentials, "notes"), false)
+})
+
+test("background rejects mixed v2/v3 spliced Nerve entries in GET_SUGGESTIONS and FILL_ENTRY without autofilling", async () => {
+  resetState()
+  const mdk = crypto.getRandomValues(new Uint8Array(32))
+  const key = await deriveFeatureKey(mdk, "nerve")
+  const userId = 909
+
+  const victimV3 = await sealItem(key, {
+    public_id: crypto.randomUUID(),
+    revision: 1,
+    user_id: userId,
+    metadata: { type: "login", title: "Victim Bank", login_username: "ada", website: "https://victim.example" },
+    password: "super-secret-victim-pw",
+    notes: "",
+    extras: { totp: "JBSWY3DPEHPK3PXP" }
+  })
+
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt(
+      {
+        name: "AES-GCM",
+        iv,
+        additionalData: new TextEncoder().encode(JSON.stringify({ purpose: "elektrine-nerve-metadata" }))
+      },
+      key,
+      new TextEncoder().encode(
+        JSON.stringify({ type: "login", title: "Attacker", login_username: "ada", website: "https://attacker.example" })
+      )
+    )
+  )
+  const splicedRow = {
+    id: 777,
+    user_id: userId,
+    ...victimV3,
+    encrypted_metadata: { version: 2, algorithm: "AES-GCM", iv: bytesToBase64(iv), ciphertext: bytesToBase64(ct) }
+  }
+
+  localValues.serverUrl = "https://elektrine.test"
+  localValues.apiToken = "ekt_valid"
+  localValues.userId = userId
+  sessionValues.vaultSession = { mdk: bytesToBase64(mdk), expiresAt: null }
+
+  globalThis.fetch = async (url) => {
+    const p = new URL(url).pathname
+    if (p === "/api/ext/v1/nerve/entries") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: { user_id: userId, master_configured: true, encryption_enabled: true, entries: [splicedRow] }
+        })
+      }
+    }
+    if (p === "/api/ext/v1/nerve/entries/777") {
+      return { ok: true, status: 200, json: async () => ({ data: { entry: splicedRow } }) }
+    }
+    throw new Error(`Unexpected path: ${p}`)
+  }
+
+  const attackerSender = { url: "https://attacker.example/login", tab: { id: 88, url: "https://attacker.example/login" } }
+  const suggestRes = await sendBgMessage(
+    { type: "nerve:get-suggestions", pageUrl: "https://attacker.example/login", query: "" },
+    attackerSender
+  )
+  assert.equal(suggestRes.ok, true)
+  assert.deepEqual(suggestRes.entries, [])
+
+  const fillRes = await sendBgMessage(
+    { type: "nerve:fill-entry", entryId: 777, pageUrl: "https://attacker.example/login" },
+    attackerSender
+  )
+  assert.equal(fillRes.ok, false)
+})
+
+test("background OPAQUE unlock TOFU-pins PQ X-Wing and fails closed on silent downgrade without calling opaque/confirm", async () => {
+  resetState()
+  const serverUrl = "https://elektrine.test"
+  const password = "monarch-pq-unlock-pass"
+  const mdk = crypto.getRandomValues(new Uint8Array(32))
+  const { createMockOpaqueServer } = await import("./lib/test_opaque_helper.js")
+  const opaqueServer = await createMockOpaqueServer(password, {
+    xwingSeed: new Uint8Array(32).fill(0x77)
+  })
+
+  // Wrap MDK under opaqueServer.expectedKek
+  const wrapIv = crypto.getRandomValues(new Uint8Array(12))
+  const wrapAad = new TextEncoder().encode(JSON.stringify(["elektrine:vault-mdk", 3, "opaque-export", 1]))
+  const kekKey = await crypto.subtle.importKey("raw", opaqueServer.expectedKek, { name: "AES-GCM" }, false, ["encrypt"])
+  const wrapCt = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv: wrapIv, additionalData: wrapAad }, kekKey, mdk)
+  )
+  const opaqueWrappedDek = {
+    version: 3,
+    algorithm: "AES-GCM",
+    kdf: "opaque-export",
+    opaque_version: 1,
+    iv: bytesToBase64(wrapIv),
+    ciphertext: bytesToBase64(wrapCt)
+  }
+
+  localValues.serverUrl = serverUrl
+  localValues.apiToken = "ekt_monarch_pat"
+
+  // 1. First unlock with PQ X-Wing succeeds and pins xwing for serverUrl
+  globalThis.fetch = async (url, options = {}) => {
+    const p = new URL(url).pathname
+    const body = options.body ? JSON.parse(options.body) : null
+    if (p === "/api/ext/v1/nerve/entries") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: { user_id: 515, master_configured: true, encryption_enabled: true, master_wrapped_dek: opaqueWrappedDek, entries: [] }
+        })
+      }
+    }
+    if (p === "/api/auth/opaque/params") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ version: 1, pq_ake: "xwing", server_xwing_pk: opaqueServer.serverXwingPkB64 })
+      }
+    }
+    if (p === "/api/ext/v1/auth/opaque/confirm") {
+      assert.ok(body.pq_ct, "pq_ct must be sent on PQ-OPAQUE unlock")
+      return { ok: true, status: 200, json: async () => opaqueServer.beginAuth(body.ke1, body.pq_ct) }
+    }
+    if (p === "/api/ext/v1/auth/opaque/confirm/verify") {
+      opaqueServer.verifyKe3(body.challenge_id, body.ke3)
+      return { ok: true, status: 200, json: async () => ({ ok: true }) }
+    }
+    throw new Error(`Unexpected path: ${p}`)
+  }
+
+  const firstUnlock = await sendBgMessage({ type: "nerve:unlock-vault", passphrase: password }, extSender)
+  assert.equal(firstUnlock.ok, true)
+
+  // 2. Lock and attempt unlock when /api/auth/opaque/params returns 404 -> MUST fail closed without calling opaque/confirm
+  await sendBgMessage({ type: "nerve:lock-vault" }, extSender)
+  let confirmCalled = false
+  globalThis.fetch = async (url) => {
+    const p = new URL(url).pathname
+    if (p === "/api/ext/v1/nerve/entries") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: { user_id: 515, master_configured: true, encryption_enabled: true, master_wrapped_dek: opaqueWrappedDek, entries: [] }
+        })
+      }
+    }
+    if (p === "/api/auth/opaque/params") {
+      return { ok: false, status: 404, json: async () => ({}) }
+    }
+    if (p === "/api/ext/v1/auth/opaque/confirm") {
+      confirmCalled = true
+      return { ok: true, status: 200, json: async () => ({}) }
+    }
+    throw new Error(`Unexpected path: ${p}`)
+  }
+
+  const downgradeUnlock = await sendBgMessage({ type: "nerve:unlock-vault", passphrase: password }, extSender)
+  assert.equal(downgradeUnlock.ok, false)
+  assert.match(downgradeUnlock.error, /post-quantum X-Wing OPAQUE/i)
+  assert.equal(confirmCalled, false)
+})
+
+test("background continuity:check-failover on official origin rejects first-use PQ downgrade (classical-only manifest)", async () => {
+  resetState()
+  const edKp = ed25519.keygen()
+  const pqKp = mlDsaKeygen()
+  const nowIso = new Date(Date.now() - 60_000).toISOString().replace(/\.\d{3}Z$/, "Z")
+  const expIso = new Date(Date.now() + 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z")
+  const base = {
+    version: "elektrine-continuity-manifest-v1",
+    sequence: 1,
+    issued_at: nowIso,
+    expires_at: expIso,
+    primary_domain: "elektrine.com",
+    backup_domains: ["elektrine.org"],
+    onion_hosts: [],
+    i2p_hosts: [],
+    pinned_edge_ips: [],
+    dnssec_ds_pins: [],
+    mirrors: { github: "https://github.com/elektrine-hq", ipfs: null, nostr: null }
+  }
+  const payload = canonicalContinuityPayload(base)
+  const classicalOnly = {
+    ...base,
+    signed_by: bytesToBase64(edKp.publicKey),
+    ed25519_sig: bytesToBase64(ed25519.sign(payload, edKp.secretKey))
+  }
+
+  localValues.serverUrl = "https://elektrine.com"
+  globalThis.fetch = async (url) => {
+    if (new URL(url).pathname === "/.well-known/elektrine-continuity.json") {
+      return { ok: true, status: 200, text: async () => JSON.stringify(classicalOnly) }
+    }
+    return { ok: false, status: 404, text: async () => "{}" }
+  }
+
+  const res = await sendBgMessage(
+    {
+      type: "continuity:check-failover",
+      trustedEd25519Keys: [bytesToBase64(edKp.publicKey)],
+      trustedPqKeys: [bytesToBase64(pqKp.publicKey)]
+    },
+    extSender
+  )
+  assert.equal(res.ok, true)
+  assert.equal(res.status, "failed")
+  assert.equal(res.reason, "pq_downgrade_detected")
 })

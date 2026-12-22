@@ -22,7 +22,7 @@ import {
   unwrapOpaquePayload,
   unwrapWithSecret
 } from "./lib/crypto.js"
-import { opaqueLoginFinish, opaqueLoginStart, resolveServerXwingPk } from "./lib/opaque_client.js"
+import { opaqueLoginFinish, opaqueLoginStart } from "./lib/opaque_client.js"
 import { createPasskeyFlow } from "./lib/passkey_flow.js"
 import {
   decryptMonarchIdentity,
@@ -96,7 +96,10 @@ import { clearClipboard } from "./lib/clipboard_clear.js"
 import { clearPin, pinStatus, restorePin, setPin, unlockWithPin } from "./lib/pin.js"
 import {
   LEGACY_UPGRADE_CONFIRMATION_CODE,
+  PQ_OPAQUE_DOWNGRADE_BLOCKED_CODE,
   purgeLegacyPlaintextSrpKeys,
+  rememberOpaquePq,
+  resolvePinnedOpaquePqParams,
   signIn
 } from "./lib/sign_in.js"
 import { cachedVault, offlineError, vaultListing } from "./lib/cache.js"
@@ -1787,10 +1790,13 @@ async function unlockSession(
           const params = await opaqueParams(settings.serverUrl).catch((err) =>
             err?.status === 404 || err?.status === 405 ? null : Promise.reject(err)
           )
-          const serverXwingPk = resolveServerXwingPk(params)
+          const { serverXwingPk, requireXwing, usedXwing } = await resolvePinnedOpaquePqParams(
+            settings.serverUrl,
+            params
+          )
           const started = await opaqueLoginStart(passphrase, {
             serverXwingPk,
-            requireXwing: params?.pq_ake === "xwing"
+            requireXwing
           })
           let challenge
           try {
@@ -1807,6 +1813,9 @@ async function unlockSession(
           if (finished.sessionKey instanceof Uint8Array) finished.sessionKey.fill(0)
           if (finished.exportKey instanceof Uint8Array) finished.exportKey.fill(0)
           await opaqueConfirmVerify(settings, challenge.challenge_id, finished.ke3).catch(() => {})
+          if (usedXwing) {
+            await rememberOpaquePq(settings.serverUrl, "xwing")
+          }
           kek = finished.kek
         }
         mdk = await unwrapOpaquePayload(data.master_wrapped_dek, kek)
@@ -1838,6 +1847,7 @@ async function unlockSession(
       throw new Error("Elektrine could not verify your password right now. Try again shortly.")
     }
     if (
+      error?.code === PQ_OPAQUE_DOWNGRADE_BLOCKED_CODE ||
       error?.message === "invalid-server-xwing-pk" ||
       error?.message === "invalid-mlkem-public-key" ||
       error?.message === "low-order-x25519-shared-secret"
@@ -2365,7 +2375,17 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
       continue
     }
 
-    const res = verifyRuntimeInvariants(site.runtime_invariants, site)
+    const verifyOpts = {
+      ...(Array.isArray(options.trustedAttestationKeys)
+        ? { trustedAttestationKeys: options.trustedAttestationKeys }
+        : {}),
+      ...(options.verifiedHardwareAttestation === true
+        ? { verifiedHardwareAttestation: true }
+        : {}),
+      ...(options.sevSnpVerified === true ? { sevSnpVerified: true } : {}),
+      ...(options.measuredBootUkiVerified === true ? { measuredBootUkiVerified: true } : {})
+    }
+    const res = verifyRuntimeInvariants(site.runtime_invariants, site, verifyOpts)
     if (res.status === "verified" && res.ok) {
       verifiedNodes += 1
     } else if (res.status === "unauthenticated_digest") {
@@ -2413,9 +2433,12 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
 async function refreshContinuityManifest(options = {}) {
   const origin = await resolveContinuityOrigin(options.origin)
   const allowOnion = Boolean(options.allowOnion)
+  const requirePq =
+    options.requirePq !== undefined ? Boolean(options.requirePq) : isOfficialElektrineOrigin(origin)
   const [result, runtimeInvariants] = await Promise.all([
     fetchAndVerifyContinuityManifest(origin, {
       allowOnion,
+      requirePq,
       ...(options.trustedEd25519Keys ? { trustedEd25519Keys: options.trustedEd25519Keys } : {}),
       ...(options.trustedPqKeys ? { trustedPqKeys: options.trustedPqKeys } : {}),
       ...(options.allowLocal !== undefined ? { allowLocal: options.allowLocal } : {})
@@ -2466,15 +2489,26 @@ async function handleContinuityCheckFailover(message = {}) {
 }
 
 async function handleContinuityVerifyInvariants(message = {}) {
+  const verifyOpts = {
+    ...(Array.isArray(message.trustedAttestationKeys)
+      ? { trustedAttestationKeys: message.trustedAttestationKeys }
+      : {}),
+    ...(message.verifiedHardwareAttestation === true
+      ? { verifiedHardwareAttestation: true }
+      : {}),
+    ...(message.sevSnpVerified === true ? { sevSnpVerified: true } : {}),
+    ...(message.measuredBootUkiVerified === true ? { measuredBootUkiVerified: true } : {})
+  }
   if (message.invariants && typeof message.invariants === "object") {
     return {
       verification: verifyRuntimeInvariants(
         message.invariants,
-        message.site || message.attestation || null
+        message.site || message.attestation || null,
+        verifyOpts
       )
     }
   }
   const origin = await resolveContinuityOrigin(message.origin)
-  const runtimeInvariants = await fetchAndVerifyEdgeRuntimeInvariants(origin)
+  const runtimeInvariants = await fetchAndVerifyEdgeRuntimeInvariants(origin, verifyOpts)
   return { origin, runtimeInvariants }
 }
