@@ -685,8 +685,15 @@ test("Nerve extension supports http://*.onion URLs, Monarch pairing username dec
   assert.equal(secretReply.ok, true)
   assert.equal(secretReply.pairingSecret, pairingSecret)
 
+  const { deriveFeatureKeyBytes } = await import("./lib/crypto.js")
+  const nerveSubkey = await deriveFeatureKeyBytes(mdk, "nerve")
   const stageReply = await sendBgMessage(
-    { type: "nerve-pairing:vault-key", key: bytesToBase64(mdk) },
+    {
+      type: "nerve-pairing:vault-key",
+      key: bytesToBase64(nerveSubkey),
+      keyScope: "nerve",
+      username: "monarch_onion"
+    },
     onionConnectSender
   )
   assert.equal(stageReply.ok, true)
@@ -722,6 +729,7 @@ test("Nerve extension supports http://*.onion URLs, Monarch pairing username dec
   )
   assert.equal(unlockReply.ok, true)
   assert.equal(unlockReply.unlocked, true)
+  assert.equal(unlockReply.keyScope, "nerve")
   assert.equal(unlockReply.username, "monarch_onion")
   assert.equal(
     localValues.username,
@@ -730,8 +738,23 @@ test("Nerve extension supports http://*.onion URLs, Monarch pairing username dec
   )
   assert.equal(sessionValues.monarchSessionUsername, "monarch_onion")
   assert.equal(authMeHit, false, "stored userId from pairing avoids /api/auth/me")
+  assert.equal(sessionValues.vaultSession?.keyScope, "nerve")
+  assert.notEqual(sessionValues.vaultSession?.mdk, bytesToBase64(mdk))
 
-  // 4) Context-menu page capture on http://*.onion fetches readable pageText from tab and encrypts it
+  // Verify Nerve-scoped pairing key CANNOT be misused as an MDK for Engram capture
+  listeners.onContextClicked(
+    { menuItemId: "engram-capture-page", pageUrl: `${onionOrigin}/research` },
+    { id: 77, url: `${onionOrigin}/research`, title: "Onion Research Note" }
+  )
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(capturedSource, null, "Nerve-scoped pairing key must not capture to Engram")
+
+  // 4) After full-vault unlock (mdk scope), context-menu page capture on http://*.onion encrypts to Engram
+  sessionValues.vaultSession = {
+    mdk: bytesToBase64(mdk),
+    keyScope: "mdk",
+    expiresAt: Date.now() + 60_000
+  }
   const prevSendMessage = globalThis.chrome.tabs.sendMessage
   globalThis.chrome.tabs.sendMessage = (_tabId, msg, cb) => {
     if (msg?.type === "engram:get-page-capture") {

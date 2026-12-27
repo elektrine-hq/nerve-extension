@@ -13,7 +13,8 @@ import {
   createPassword,
   DEFAULT_PASSPHRASE_OPTIONS,
   DEFAULT_PASSWORD_OPTIONS,
-  deriveFeatureKey
+  deriveFeatureKey,
+  resolveFeatureKey
 } from "./lib/crypto.js"
 import { entryAllowedForPage } from "./lib/entry_match.js"
 import { breachCount, passwordStrength, reusedGroups } from "./lib/health.js"
@@ -280,7 +281,9 @@ async function applyListing(data, syncedAt, preview) {
   if (!data.master_configured) return setStatus("unconfigured")
   if (data.encryption_enabled === false) return setStatus("encryption_disabled")
 
-  const vaultKey = (await runtimeMessage({ type: MESSAGE_TYPES.GET_VAULT_KEY })).mdk || ""
+  const vaultKeyRes = await runtimeMessage({ type: MESSAGE_TYPES.GET_VAULT_KEY })
+  const vaultKey = vaultKeyRes.mdk || ""
+  const keyScope = vaultKeyRes.keyScope === "nerve" ? "nerve" : "mdk"
 
   if (!vaultKey) {
     state.key = null
@@ -290,12 +293,12 @@ async function applyListing(data, syncedAt, preview) {
     return
   }
 
-  const mdkBytes = base64ToBytes(vaultKey)
+  const keyBytes = base64ToBytes(vaultKey)
   try {
-    state.key = await deriveFeatureKey(mdkBytes, FEATURE)
+    state.key = await resolveFeatureKey(keyBytes, FEATURE, keyScope)
     const encIdentity = data.encrypted_identity || data.user?.encrypted_identity || null
-    if (!preview && encIdentity) {
-      const decrypted = await decryptMonarchIdentity(mdkBytes, encIdentity)
+    if (!preview && encIdentity && keyScope === "mdk") {
+      const decrypted = await decryptMonarchIdentity(keyBytes, encIdentity)
       if (decrypted) {
         const resolved = decrypted.username || "Monarch"
         await saveSettings({ ...state.settings, monarchMode: true, username: "Monarch" }).catch(
@@ -309,7 +312,7 @@ async function applyListing(data, syncedAt, preview) {
       }
     }
   } finally {
-    mdkBytes.fill(0)
+    keyBytes.fill(0)
   }
 
   const finalUid = uid || (await resolveUserId(state.settings))
@@ -373,7 +376,16 @@ function continuityStatusBadgeLabel() {
   if (c.status === "verified" || c.status === "pinned") {
     const seq = Number.isInteger(c.sequence) ? `#${c.sequence}` : ""
     const alg = c.pqVerified ? "PQ" : "Ed25519"
-    return [seq, alg].filter(Boolean).join(" · ")
+    const invStatus = c.runtimeInvariantsStatus || c.runtimeInvariants?.status || null
+    const invLabel =
+      invStatus === "failed"
+        ? "Invariants failed"
+        : invStatus === "verified"
+          ? "Invariants verified"
+          : invStatus === "unauthenticated_digest"
+            ? "Invariants unverified"
+            : ""
+    return [seq, alg, invLabel].filter(Boolean).join(" · ")
   }
   return "Unverified"
 }
@@ -1315,11 +1327,13 @@ function updateClipProjectOptions(projects) {
 async function loadClipProjects() {
   state.clip.projectsLoaded = true
   try {
-    const vaultKey = (await runtimeMessage({ type: MESSAGE_TYPES.GET_VAULT_KEY })).mdk || ""
+    const vaultKeyRes = await runtimeMessage({ type: MESSAGE_TYPES.GET_VAULT_KEY })
+    const vaultKey = vaultKeyRes.mdk || ""
+    const keyScope = vaultKeyRes.keyScope === "nerve" ? "nerve" : "mdk"
     const data = await listEngramProjects(state.settings)
     const raw = Array.isArray(data?.projects) ? data.projects : Array.isArray(data) ? data : []
     let engramKey = null
-    if (vaultKey) {
+    if (vaultKey && keyScope === "mdk") {
       const mdkBytes = base64ToBytes(vaultKey)
       try {
         engramKey = await deriveEngramKey(mdkBytes)
@@ -2511,10 +2525,15 @@ async function capture() {
   render()
 
   try {
-    const vaultKey = (await runtimeMessage({ type: MESSAGE_TYPES.GET_VAULT_KEY })).mdk || ""
+    const vaultKeyRes = await runtimeMessage({ type: MESSAGE_TYPES.GET_VAULT_KEY })
+    const vaultKey = vaultKeyRes.mdk || ""
+    const keyScope = vaultKeyRes.keyScope === "nerve" ? "nerve" : "mdk"
     if (!vaultKey) {
       await lock()
       throw new Error("Unlock Nerve first before capturing to Engram.")
+    }
+    if (keyScope !== "mdk") {
+      throw new Error("Unlock Nerve with your account password before capturing to Engram.")
     }
     const page = await pageCapture(state.currentTab)
     const clipPayload = {

@@ -239,6 +239,9 @@ test("resolveFailoverOrigins orders backup_domains -> onion_hosts (when allowed)
       ["edge_ip", "https://[2001:db8::42]", VALID_SPKI]
     ]
   )
+  for (const edge of noOnion.filter((item) => item.kind === "edge_ip")) {
+    assert.equal(edge.tlsSpkiEnforcedInBrowser, false)
+  }
 
   const withOnion = resolveFailoverOrigins(manifest, { allowOnion: true })
   assert.deepEqual(

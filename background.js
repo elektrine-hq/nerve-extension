@@ -19,6 +19,7 @@ import {
   deriveFeatureKey,
   isClientPayload,
   isOpaqueExportPayload,
+  resolveFeatureKey,
   unwrapOpaquePayload,
   unwrapWithSecret
 } from "./lib/crypto.js"
@@ -93,7 +94,7 @@ import {
 } from "./lib/entry_match.js"
 import { safeHost, webHost } from "./lib/url.js"
 import { clearClipboard } from "./lib/clipboard_clear.js"
-import { clearPin, pinStatus, restorePin, setPin, unlockWithPin } from "./lib/pin.js"
+import { clearPin, getPinKeyScope, pinStatus, restorePin, setPin, unlockWithPin } from "./lib/pin.js"
 import {
   LEGACY_UPGRADE_CONFIRMATION_CODE,
   PQ_OPAQUE_DOWNGRADE_BLOCKED_CODE,
@@ -382,12 +383,15 @@ async function handleMessage(message, sender) {
 
     case MESSAGE_TYPES.GET_VAULT_KEY: {
       assertExtensionPageSender(sender)
-      const mdk = await currentVaultKey()
+      const sessionKey = await currentVaultKeyMaterial()
       try {
-        if (mdk) await touchVaultSession()
-        return { mdk: mdk ? bytesToBase64(mdk) : "" }
+        if (sessionKey?.bytes) await touchVaultSession()
+        return {
+          mdk: sessionKey?.bytes ? bytesToBase64(sessionKey.bytes) : "",
+          keyScope: sessionKey?.keyScope || "mdk"
+        }
       } finally {
-        if (mdk) mdk.fill(0)
+        if (sessionKey?.bytes) sessionKey.bytes.fill(0)
       }
     }
 
@@ -406,21 +410,22 @@ async function handleMessage(message, sender) {
 
     case MESSAGE_TYPES.PIN_SET: {
       assertExtensionPageSender(sender)
-      const mdk = await currentVaultKey()
-      if (!mdk) throw new Error("Unlock Nerve first.")
+      const sessionKey = await currentVaultKeyMaterial()
+      if (!sessionKey?.bytes) throw new Error("Unlock Nerve first.")
       try {
-        await setPin(mdk, message.pin)
+        await setPin(sessionKey.bytes, message.pin, { keyScope: sessionKey.keyScope })
         return { enabled: true }
       } finally {
-        mdk.fill(0)
+        sessionKey.bytes.fill(0)
       }
     }
 
     case MESSAGE_TYPES.PIN_UNLOCK: {
       assertExtensionPageSender(sender)
+      const keyScope = await getPinKeyScope()
       const mdk = await unlockWithPin(message.pin)
       try {
-        await openVaultSession(mdk)
+        await openVaultSession(mdk, { keyScope })
         return { status: "unlocked" }
       } finally {
         if (mdk instanceof Uint8Array) mdk.fill(0)
@@ -481,7 +486,9 @@ async function handleMessage(message, sender) {
     case "nerve-pairing:vault-key":
       assertContentScriptSender(sender)
       if (sender.frameId && sender.frameId !== 0) return { stored: false }
-      return { stored: await stagePairingKey(sender.url, message.key, message.username) }
+      return {
+        stored: await stagePairingKey(sender.url, message.key, message.username, "nerve")
+      }
 
     case MESSAGE_TYPES.SIGN_IN:
       assertExtensionPageSender(sender)
@@ -532,8 +539,8 @@ async function pairingSecretForPage(pageUrl) {
 }
 
 // Only the connect page of this extension's own pending request can hand over
-// the key, and it waits here until the website has issued the token.
-async function stagePairingKey(pageUrl, key, username = null) {
+// the derived Nerve subkey, and it waits here until the website has issued the token.
+async function stagePairingKey(pageUrl, key, username = null, keyScope = "nerve") {
   if (typeof key !== "string" || !(await pairingSecretForPage(pageUrl))) return false
   let keyBytes = null
   try {
@@ -548,7 +555,10 @@ async function stagePairingKey(pageUrl, key, username = null) {
     typeof username === "string" && username.trim() !== "" && !isMonarchPseudonym(username)
       ? username.trim()
       : null
-  if (!(await setPendingPairingKey(key, { username: cleanUsername }))) return false
+  const normalizedScope = keyScope === "nerve" ? "nerve" : "nerve"
+  if (!(await setPendingPairingKey(key, { username: cleanUsername, keyScope: normalizedScope }))) {
+    return false
+  }
 
   chrome.alarms?.create(PAIRING_KEY_ALARM, { when: Date.now() + PAIRING_KEY_TTL_MS })
   return true
@@ -589,17 +599,23 @@ async function unlockFromPairing({ encryptedIdentity = null, monarchMode = false
   }
 
   void chrome.alarms?.clear(PAIRING_KEY_ALARM)
-  const mdk = base64ToBytes(handoff.key)
+  const keyScope = handoff.keyScope === "mdk" ? "mdk" : "nerve"
+  const keyBytes = base64ToBytes(handoff.key)
   let resolvedUsername = null
   try {
-    await openVaultSession(mdk)
-    await restorePin(mdk)
+    await openVaultSession(keyBytes, { keyScope })
+    await restorePin(keyBytes, { keyScope })
     const settings = await getSettings()
-    resolvedUsername = await resolveMonarchUsernameWithMdk(mdk, settings, {
-      handoffUsername: handoff.username,
-      encryptedIdentity,
-      monarchMode
-    })
+    resolvedUsername =
+      keyScope === "mdk"
+        ? await resolveMonarchUsernameWithMdk(keyBytes, settings, {
+            handoffUsername: handoff.username,
+            encryptedIdentity,
+            monarchMode
+          })
+        : handoff.username && !isMonarchPseudonym(handoff.username)
+          ? handoff.username
+          : sanitizeDisplayUsername(settings.username, { monarchMode }) || null
     const isMonarch = Boolean(
       monarchMode ||
         encryptedIdentity ||
@@ -622,9 +638,9 @@ async function unlockFromPairing({ encryptedIdentity = null, monarchMode = false
       }
     }
   } finally {
-    mdk.fill(0)
+    keyBytes.fill(0)
   }
-  return { unlocked: true, username: resolvedUsername }
+  return { unlocked: true, username: resolvedUsername, keyScope }
 }
 
 async function isElektrinePage(pageUrl) {
@@ -895,10 +911,15 @@ async function captureContextToEngram(info, tab) {
       throw new Error("Connect your Elektrine account before capturing.")
     }
 
-    const mdk = await currentVaultKey()
-    if (!mdk) {
+    const sessionKey = await currentVaultKeyMaterial()
+    if (!sessionKey?.bytes) {
       throw new Error("Unlock Nerve from the toolbar button before capturing to Engram.")
     }
+    if (sessionKey.keyScope !== "mdk") {
+      sessionKey.bytes.fill(0)
+      throw new Error("Unlock Nerve with your account password before capturing to Engram.")
+    }
+    const mdk = sessionKey.bytes
 
     const tabCapture =
       info.menuItemId === ENGRAM_CONTEXT_MENUS.PAGE && tab?.id
@@ -938,10 +959,15 @@ async function captureFileToEngram(info) {
       throw new Error("Connect your Elektrine account before capturing.")
     }
 
-    const mdk = await currentVaultKey()
-    if (!mdk) {
+    const sessionKey = await currentVaultKeyMaterial()
+    if (!sessionKey?.bytes) {
       throw new Error("Unlock Nerve from the toolbar button before saving files to Engram.")
     }
+    if (sessionKey.keyScope !== "mdk") {
+      sessionKey.bytes.fill(0)
+      throw new Error("Unlock Nerve with your account password before saving files to Engram.")
+    }
+    const mdk = sessionKey.bytes
 
     try {
       const targetUrl = info.srcUrl || info.linkUrl || ""
@@ -1636,21 +1662,21 @@ async function getNerveSession() {
     return { status: "encryption_disabled", settings, userId, theme, entries }
   }
 
-  const mdk = await currentVaultKey()
+  const sessionKey = await currentVaultKeyMaterial()
 
-  if (!mdk) {
+  if (!sessionKey?.bytes) {
     return { status: "locked", settings, userId, theme, entries }
   }
 
   let key
 
   try {
-    key = await deriveFeatureKey(mdk, FEATURE)
+    key = await resolveFeatureKey(sessionKey.bytes, FEATURE, sessionKey.keyScope)
   } catch (_error) {
     await lockVault({ broadcast: true })
     return { status: "locked", settings, userId, theme, entries }
   } finally {
-    mdk.fill(0)
+    sessionKey.bytes.fill(0)
   }
 
   if (!userId) {
@@ -1883,9 +1909,10 @@ async function unlockSession(
   return { status: "unlocked" }
 }
 
-async function openVaultSession(mdk) {
+async function openVaultSession(keyBytes, { keyScope = "mdk" } = {}) {
   const expiresAt = await nextVaultExpiry()
-  await setVaultSession({ mdk: bytesToBase64(mdk), expiresAt })
+  const normalizedScope = keyScope === "nerve" ? "nerve" : "mdk"
+  await setVaultSession({ mdk: bytesToBase64(keyBytes), keyScope: normalizedScope, expiresAt })
   scheduleVaultLock(expiresAt)
   await broadcastNerveSessionChanged("unlocked")
 }
@@ -1912,7 +1939,7 @@ async function nextVaultExpiry() {
   return timeout === "restart" ? null : Date.now() + Number(timeout) * 60 * 1000
 }
 
-async function currentVaultKey() {
+async function currentVaultKeyMaterial() {
   const session = await getVaultSession()
   if (!session) return null
 
@@ -1921,7 +1948,15 @@ async function currentVaultKey() {
     return null
   }
 
-  return base64ToBytes(session.mdk)
+  return {
+    bytes: base64ToBytes(session.mdk),
+    keyScope: session.keyScope === "nerve" ? "nerve" : "mdk"
+  }
+}
+
+async function currentVaultKey() {
+  const material = await currentVaultKeyMaterial()
+  return material ? material.bytes : null
 }
 
 async function touchVaultSession() {
@@ -2287,21 +2322,30 @@ function summarizeContinuityStatus(result, pinned, runtimeInvariants = null) {
     failoverActive,
     failoverBanner,
     failoverOrigins,
-    runtimeInvariants: runtimeInvariants || null
+    runtimeInvariants: runtimeInvariants || null,
+    runtimeInvariantsStatus: runtimeInvariants?.status || "unavailable",
+    runtimeInvariantsVerified: Boolean(
+      runtimeInvariants?.status === "verified" && runtimeInvariants?.allPassed === true
+    )
   }
 }
 
 async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
   const checkedAt = Date.now()
   const fetchImpl = options.fetch || globalThis.fetch
+  const trustedKeys = Array.isArray(options.trustedAttestationKeys)
+    ? options.trustedAttestationKeys.filter((k) => typeof k === "string" && k.trim() !== "")
+    : []
   if (!origin || typeof fetchImpl !== "function") {
     return {
       status: "unavailable",
       checkedAt,
       totalNodes: 0,
       verifiedNodes: 0,
+      unauthenticatedNodes: 0,
       failedNodes: 0,
-      allPassed: null,
+      trustedKeysConfigured: trustedKeys.length > 0,
+      allPassed: false,
       nodes: []
     }
   }
@@ -2320,8 +2364,10 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
       checkedAt,
       totalNodes: 0,
       verifiedNodes: 0,
+      unauthenticatedNodes: 0,
       failedNodes: 0,
-      allPassed: null,
+      trustedKeysConfigured: trustedKeys.length > 0,
+      allPassed: false,
       nodes: []
     }
   }
@@ -2332,8 +2378,10 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
       checkedAt,
       totalNodes: 0,
       verifiedNodes: 0,
+      unauthenticatedNodes: 0,
       failedNodes: 0,
-      allPassed: null,
+      trustedKeysConfigured: trustedKeys.length > 0,
+      allPassed: false,
       nodes: []
     }
   }
@@ -2347,8 +2395,10 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
       checkedAt,
       totalNodes: 0,
       verifiedNodes: 0,
+      unauthenticatedNodes: 0,
       failedNodes: 0,
-      allPassed: null,
+      trustedKeysConfigured: trustedKeys.length > 0,
+      allPassed: false,
       nodes: []
     }
   }
@@ -2376,9 +2426,7 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
     }
 
     const verifyOpts = {
-      ...(Array.isArray(options.trustedAttestationKeys)
-        ? { trustedAttestationKeys: options.trustedAttestationKeys }
-        : {}),
+      trustedAttestationKeys: trustedKeys,
       ...(options.verifiedHardwareAttestation === true
         ? { verifiedHardwareAttestation: true }
         : {}),
@@ -2386,7 +2434,7 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
       ...(options.measuredBootUkiVerified === true ? { measuredBootUkiVerified: true } : {})
     }
     const res = verifyRuntimeInvariants(site.runtime_invariants, site, verifyOpts)
-    if (res.status === "verified" && res.ok) {
+    if (res.status === "verified" && res.ok && trustedKeys.length > 0) {
       verifiedNodes += 1
     } else if (res.status === "unauthenticated_digest") {
       unauthenticatedNodes += 1
@@ -2395,9 +2443,9 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
     }
     nodes.push({
       name,
-      ok: Boolean(res.ok),
+      ok: Boolean(res.ok && res.status === "verified" && trustedKeys.length > 0),
       status: res.status || (res.ok ? "verified" : "failed"),
-      authenticated: Boolean(res.authenticated),
+      authenticated: Boolean(res.authenticated && trustedKeys.length > 0),
       sevSnpAttested: Boolean(res.sevSnpAttested),
       measuredBootUki: Boolean(res.measuredBootUki),
       digestValid: Boolean(res.digestValid),
@@ -2410,7 +2458,10 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
   const status =
     failedNodes > 0
       ? "failed"
-      : verifiedNodes > 0 && unauthenticatedNodes === 0 && verifiedNodes === sites.length
+      : trustedKeys.length > 0 &&
+          verifiedNodes > 0 &&
+          unauthenticatedNodes === 0 &&
+          verifiedNodes === sites.length
         ? "verified"
         : unauthenticatedNodes > 0 || verifiedNodes > 0
           ? "unauthenticated_digest"
@@ -2425,7 +2476,13 @@ async function fetchAndVerifyEdgeRuntimeInvariants(origin, options = {}) {
     verifiedNodes,
     unauthenticatedNodes,
     failedNodes,
-    allPassed: status === "verified" && verifiedNodes > 0 && failedNodes === 0 && unauthenticatedNodes === 0,
+    trustedKeysConfigured: trustedKeys.length > 0,
+    allPassed:
+      status === "verified" &&
+      trustedKeys.length > 0 &&
+      verifiedNodes > 0 &&
+      failedNodes === 0 &&
+      unauthenticatedNodes === 0,
     nodes
   }
 }
@@ -2443,7 +2500,17 @@ async function refreshContinuityManifest(options = {}) {
       ...(options.trustedPqKeys ? { trustedPqKeys: options.trustedPqKeys } : {}),
       ...(options.allowLocal !== undefined ? { allowLocal: options.allowLocal } : {})
     }),
-    fetchAndVerifyEdgeRuntimeInvariants(origin, { fetch: options.fetch })
+    fetchAndVerifyEdgeRuntimeInvariants(origin, {
+      fetch: options.fetch,
+      ...(Array.isArray(options.trustedAttestationKeys)
+        ? { trustedAttestationKeys: options.trustedAttestationKeys }
+        : {}),
+      ...(options.verifiedHardwareAttestation === true
+        ? { verifiedHardwareAttestation: true }
+        : {}),
+      ...(options.sevSnpVerified === true ? { sevSnpVerified: true } : {}),
+      ...(options.measuredBootUkiVerified === true ? { measuredBootUkiVerified: true } : {})
+    })
   ])
   const pinned = result.pinned || (await getPinnedContinuityManifest(origin))
   const summary = summarizeContinuityStatus(result, pinned, runtimeInvariants)

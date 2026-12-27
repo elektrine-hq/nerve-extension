@@ -32,6 +32,7 @@
       const payload = {
         type: "nerve-pairing:vault-key",
         key: event.data.key,
+        keyScope: "nerve",
         ...(typeof event.data.username === "string" && event.data.username.trim() !== ""
           ? { username: event.data.username.trim() }
           : {})

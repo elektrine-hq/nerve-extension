@@ -178,7 +178,9 @@
     }
   }
 
-  async function hashUrl(url) {
+  const CSS_TEXT_SECURITY_RE = /(?:^|;)\s*(?:-webkit-)?text-security\s*:\s*(?!none\b)[a-z-]+/i
+
+  async function hashUrl(url, { isWorker = false } = {}) {
     if (navigator?.serviceWorker?.controller) {
       return "sha384-SW_CONTROLLED_REJECTED"
     }
@@ -218,6 +220,13 @@
         )
       ) {
         return "sha384-VARY_REJECTED"
+      }
+      if (isWorker) {
+        const hasPositiveMaxAge = /\bmax-age\s*=\s*[1-9]\d*\b/.test(cacheControl)
+        const hasImmutable = /\bimmutable\b/.test(cacheControl)
+        if (!hasPositiveMaxAge && !hasImmutable) {
+          return "sha384-WORKER_TOCTOU_REJECTED"
+        }
       }
       return `sha384-${await digest("SHA-384", new Uint8Array(await response.arrayBuffer()))}`
     } catch (_err) {
@@ -435,19 +444,60 @@
     return true
   }
 
+  function isCssMaskedTextInput(el) {
+    if (!el || typeof el !== "object") return false
+    const tag = String(el.nodeName || el.tagName || "").toLowerCase()
+    if (tag && tag !== "input" && tag !== "textarea") return false
+    if (tag === "input") {
+      const type = String(el.getAttribute?.("type") || el.type || "text").trim().toLowerCase()
+      if (type && !["text", "search", "email", "tel", "url"].includes(type)) return false
+    }
+    const inlineWebkit = String(el.style?.webkitTextSecurity || "").trim().toLowerCase()
+    const inlineStd = String(el.style?.textSecurity || "").trim().toLowerCase()
+    if ((inlineWebkit && inlineWebkit !== "none") || (inlineStd && inlineStd !== "none")) {
+      return true
+    }
+    const styleAttr =
+      typeof el.getAttribute === "function" ? String(el.getAttribute("style") || "") : ""
+    if (styleAttr && CSS_TEXT_SECURITY_RE.test(styleAttr)) {
+      return true
+    }
+    if (typeof globalThis.getComputedStyle === "function") {
+      try {
+        const computed = globalThis.getComputedStyle(el)
+        const computedWebkit = String(
+          computed?.webkitTextSecurity || computed?.getPropertyValue?.("-webkit-text-security") || ""
+        )
+          .trim()
+          .toLowerCase()
+        const computedStd = String(
+          computed?.textSecurity || computed?.getPropertyValue?.("text-security") || ""
+        )
+          .trim()
+          .toLowerCase()
+        if ((computedWebkit && computedWebkit !== "none") || (computedStd && computedStd !== "none")) {
+          return true
+        }
+      } catch (_err) {
+        // Ignore mock elements that are not real DOM nodes for getComputedStyle.
+      }
+    }
+    return false
+  }
+
   function isPasswordInputElement(el) {
     if (!el || typeof el !== "object") return false
     const tag = String(el.nodeName || el.tagName || "").toLowerCase()
     if (tag !== "input") return false
     const type = String(el.getAttribute?.("type") || el.type || "").trim().toLowerCase()
-    return type === "password"
+    return type === "password" || isCssMaskedTextInput(el)
   }
 
   function isSensitiveInputElement(el) {
     if (!el || typeof el !== "object") return false
     const tag = String(el.nodeName || el.tagName || "").toLowerCase()
     if (tag && tag !== "input" && tag !== "textarea") return false
-    if (isPasswordInputElement(el)) return true
+    if (isPasswordInputElement(el) || isCssMaskedTextInput(el)) return true
     if (typeof el.matches === "function") {
       try {
         if (el.matches(SENSITIVE_INPUT_SELECTOR)) return true
@@ -1139,6 +1189,7 @@
 
   function isSensitiveInput(el) {
     if (!el || typeof el !== "object") return false
+    if (isCssMaskedTextInput(el)) return true
     if (typeof el.matches === "function") {
       try {
         return el.matches(SENSITIVE_INPUT_SELECTOR)
@@ -1174,6 +1225,11 @@
     if (!lockdownActive || !document || typeof document.querySelectorAll !== "function") return
     for (const input of document.querySelectorAll(SENSITIVE_INPUT_SELECTOR)) {
       lockSingleInput(input)
+    }
+    for (const candidate of document.querySelectorAll("input, textarea")) {
+      if (isCssMaskedTextInput(candidate)) {
+        lockSingleInput(candidate)
+      }
     }
   }
 
@@ -1752,8 +1808,11 @@
         discoveredUnsafeUrls.add(UNSAFE_URL_SCHEMES.test(url) ? url : strippedUrl)
       }
       const existingResource = discoveredResources.get(url)
+      const isWorkerInitiator = initiator === "worker" || initiator === "sharedworker"
       if (!existingResource) {
-        const hash = isSameHttpOrigin(url) ? await hashUrl(url) : null
+        const hash = isSameHttpOrigin(url)
+          ? await hashUrl(url, { isWorker: isWorkerInitiator })
+          : null
         discoveredResources.set(url, {
           url,
           hash,
@@ -1761,9 +1820,12 @@
         })
       } else if (
         initiator &&
-        (initiator === "worker" || initiator === "sharedworker" || !existingResource.initiatorType)
+        (isWorkerInitiator || !existingResource.initiatorType)
       ) {
         existingResource.initiatorType = initiator
+        if (isWorkerInitiator && isSameHttpOrigin(url) && existingResource.hash !== "sha384-SW_CONTROLLED_REJECTED") {
+          existingResource.hash = await hashUrl(url, { isWorker: true })
+        }
       }
     }
 
@@ -1804,8 +1866,12 @@
     }
 
     const hasSensitiveInputs = Boolean(
-      typeof document?.querySelector === "function" &&
-        document.querySelector(SENSITIVE_INPUT_SELECTOR)
+      (typeof document?.querySelector === "function" &&
+        document.querySelector(SENSITIVE_INPUT_SELECTOR)) ||
+        (typeof document?.querySelectorAll === "function" &&
+          Array.from(document.querySelectorAll("input, textarea")).some((el) =>
+            isCssMaskedTextInput(el)
+          ))
     )
 
     const headParsing = document?.readyState === "loading" && !document?.body

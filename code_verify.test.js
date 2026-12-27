@@ -993,7 +993,7 @@ test("checkReport fails when <meta name='elektrine-wasm-integrity'> is omitted a
   const server = await buildKtManifestServer({
     assets: {
       ...sampleAssets,
-      "/wasm/enclave_worker.js": "sha384-WORKER"
+      "/wasm/crypto_worker.js": "sha384-WORKER"
     },
     withReleaseSignature: true
   })
@@ -1050,7 +1050,7 @@ test("checkReport fails when <meta name='elektrine-wasm-integrity'> is omitted a
     nodeName: "LINK",
     rel: "preload",
     as: "worker",
-    href: `${origin}/wasm/enclave_worker.js`,
+    href: `${origin}/wasm/crypto_worker.js`,
     integrity: "sha384-WORKER"
   }
 
@@ -1111,13 +1111,19 @@ test("checkReport fails when <meta name='elektrine-wasm-integrity'> is omitted a
     {
       getEntriesByType: (type) =>
         type === "resource"
-          ? [{ name: `${origin}/wasm/enclave_worker.js`, initiatorType: "worker" }]
+          ? [{ name: `${origin}/wasm/crypto_worker.js`, initiatorType: "worker" }]
           : []
     },
     async (url) => {
       const bytes = url.endsWith("/assets/app.js") ? tamperedAppBytes : tamperedWorkerBytes
       return {
         ok: true,
+        headers: {
+          get: (name) =>
+            String(name).toLowerCase() === "cache-control"
+              ? "public, max-age=31536000, immutable"
+              : null
+        },
         arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
       }
     },
@@ -1158,12 +1164,12 @@ test("checkReport fails when <meta name='elektrine-wasm-integrity'> is omitted a
   assert.equal(appTag?.integrity, null, "recordTag must never upgrade null integrity on DOM mutation")
   assert.equal(appTag?.hash, expectedTamperedAppSri)
 
-  const preloadTag = sent[0].tags.find((item) => item.url === `${origin}/wasm/enclave_worker.js`)
+  const preloadTag = sent[0].tags.find((item) => item.url === `${origin}/wasm/crypto_worker.js`)
   assert.equal(preloadTag?.integrity, null, "worker preload link integrity is not browser-enforced")
   assert.equal(preloadTag?.hash, expectedTamperedWorkerSri)
 
   const workerResource = sent[0].resources.find(
-    (item) => item.url === `${origin}/wasm/enclave_worker.js`
+    (item) => item.url === `${origin}/wasm/crypto_worker.js`
   )
   assert.ok(workerResource, "worker preload must not suppress resource verification")
   assert.equal(workerResource.hash, expectedTamperedWorkerSri)
@@ -3573,8 +3579,32 @@ test("verifyPage closes SW TOCTOU gap via browser-enforced <script type='importm
     return server.fetchImpl(url, init)
   }
 
-  // 1) SW-controlled dynamic JS chunk + WASM covered by verified importmap + wasm meta -> verified!
-  const closedRes = await verifyPage(
+  // 1) SW-controlled dynamic JS chunk covered by browser-native importmap integrity -> verified!
+  const closedJsRes = await verifyPage(
+    origin,
+    {
+      tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+      inline: [],
+      resources: [
+        { url: `${origin}/assets/chunk-lazy.js`, hash: "sha384-SW_CONTROLLED_REJECTED" }
+      ],
+      wasmIntegrityMeta: { "/wasm/elektrine_wasm_bg.wasm": "sha384-WASM" },
+      importMapIntegrity: {
+        "/assets/app.js": "sha384-APP",
+        "/assets/chunk-lazy.js": "sha384-LAZY"
+      },
+      importMapIntegrityEnforced: true,
+      serviceWorkers: [`${origin}/sw.js`],
+      serviceWorkerControlled: true
+    },
+    { fetchImpl, ...server.verifyOpts }
+  )
+  assert.equal(closedJsRes.status, "verified")
+  assert.deepEqual(closedJsRes.problems, [])
+
+  // 1b) High #28: SW-controlled .wasm asset MUST NOT be exempted by custom <meta name="elektrine-wasm-integrity">
+  //     because browsers do not enforce SRI on custom meta tags; must stay unverifiable_service_worker!
+  const swWasmRes = await verifyPage(
     origin,
     {
       tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
@@ -3594,8 +3624,8 @@ test("verifyPage closes SW TOCTOU gap via browser-enforced <script type='importm
     },
     { fetchImpl, ...server.verifyOpts }
   )
-  assert.equal(closedRes.status, "verified")
-  assert.deepEqual(closedRes.problems, [])
+  assert.equal(swWasmRes.status, "unverifiable_service_worker")
+  assert.deepEqual(swWasmRes.unverifiableResources, ["/wasm/elektrine_wasm_bg.wasm"])
 
   // 2) Older browser without importmap integrity enforcement -> stays unverifiable_service_worker
   const oldBrowserRes = await verifyPage(
@@ -3694,4 +3724,148 @@ test("verifyPage closes SW TOCTOU gap via browser-enforced <script type='importm
     )
     assert.deepEqual(workerRes.unverifiableResources, ["/assets/chunk-lazy.js"])
   }
+})
+
+test("High #28: rejects uncacheable Worker TOCTOU fetches and locks CSS-masked text inputs", async () => {
+  const manifest = {
+    version: "v1",
+    assets: {
+      "/assets/app.js": "sha384-APP",
+      "/wasm/crypto_worker.js": "sha384-WORKER"
+    },
+    inline: []
+  }
+
+  // Worker resource rejected for missing cacheability fails closed in checkReport
+  const workerToctou = checkReport(
+    origin,
+    {
+      tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+      inline: [],
+      resources: [
+        {
+          url: `${origin}/wasm/crypto_worker.js`,
+          hash: "sha384-WORKER_TOCTOU_REJECTED",
+          initiatorType: "worker"
+        }
+      ]
+    },
+    manifest
+  )
+  assert.equal(workerToctou.status, "failed")
+  assert.ok(workerToctou.problems.some((p) => p.includes("Worker script cannot be verified")))
+
+  // Content script flags uncacheable worker fetch as sha384-WORKER_TOCTOU_REJECTED
+  // and locks CSS-masked text inputs (-webkit-text-security: disc)
+  const contentScript = readFileSync(new URL("./code_verify_content.js", import.meta.url), "utf8")
+  const maskedInput = {
+    nodeName: "INPUT",
+    tagName: "INPUT",
+    type: "text",
+    value: "secret-password",
+    disabled: false,
+    readOnly: false,
+    style: { webkitTextSecurity: "disc" },
+    attributes: [{ name: "style", value: "-webkit-text-security: disc" }],
+    getAttribute(name) {
+      if (name === "type") return "text"
+      if (name === "style") return "-webkit-text-security: disc"
+      return null
+    },
+    hasAttribute(name) {
+      return name === "style"
+    },
+    setAttribute() {},
+    matches() {
+      return false
+    }
+  }
+  const mockDoc = {
+    readyState: "complete",
+    documentElement: { tagName: "HTML", appendChild() {} },
+    head: { appendChild() {} },
+    body: { appendChild() {} },
+    createElement: () => ({ style: {}, setAttribute() {}, appendChild() {}, attachShadow: () => ({ appendChild() {} }) }),
+    querySelector: () => null,
+    querySelectorAll(sel) {
+      if (sel === "input, textarea") return [maskedInput]
+      return []
+    },
+    addEventListener() {}
+  }
+
+  const sent = []
+  let enabledCb = null
+  let scheduled = null
+  const runner = new Function(
+    "chrome",
+    "document",
+    "location",
+    "navigator",
+    "performance",
+    "fetch",
+    "crypto",
+    "btoa",
+    "TextEncoder",
+    "URL",
+    "MutationObserver",
+    "setTimeout",
+    "clearTimeout",
+    contentScript
+  )
+  runner(
+    {
+      runtime: {
+        lastError: null,
+        sendMessage(payload, cb) {
+          if (payload.type === "code-verify:enabled") {
+            enabledCb = cb
+            return
+          }
+          if (payload.type === "code-verify:report") {
+            sent.push(payload.report)
+            cb({ status: "failed", problems: ["Tampered worker"] })
+          }
+        }
+      }
+    },
+    mockDoc,
+    new URL(`${origin}/login`),
+    { serviceWorker: null },
+    {
+      getEntriesByType: (type) =>
+        type === "resource"
+          ? [{ name: `${origin}/wasm/crypto_worker.js`, initiatorType: "worker" }]
+          : []
+    },
+    async () => ({
+      ok: true,
+      headers: { get: () => null },
+      arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer
+    }),
+    globalThis.crypto,
+    globalThis.btoa,
+    globalThis.TextEncoder,
+    globalThis.URL,
+    class {
+      observe() {}
+      disconnect() {}
+    },
+    (fn) => {
+      scheduled = fn
+      return 1
+    },
+    () => {}
+  )
+
+  enabledCb({ enabled: true })
+  await Promise.resolve()
+  await scheduled()
+
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].hasSensitiveInputs, true, "CSS-masked text input must be treated as sensitive")
+  const workerRes = sent[0].resources.find((r) => r.url === `${origin}/wasm/crypto_worker.js`)
+  assert.equal(workerRes?.hash, "sha384-WORKER_TOCTOU_REJECTED")
+  assert.equal(maskedInput.disabled, true, "CSS-masked text input must be disabled on lockdown")
+  assert.equal(maskedInput.value, "", "CSS-masked text input value must be wiped on lockdown")
 })
