@@ -497,7 +497,11 @@
     if (!el || typeof el !== "object") return false
     const tag = String(el.nodeName || el.tagName || "").toLowerCase()
     if (tag && tag !== "input" && tag !== "textarea") return false
-    if (isPasswordInputElement(el) || isCssMaskedTextInput(el)) return true
+    if (tag === "input") {
+      if (isPasswordInputElement(el)) return true
+    } else if (isCssMaskedTextInput(el)) {
+      return true
+    }
     if (typeof el.matches === "function") {
       try {
         if (el.matches(SENSITIVE_INPUT_SELECTOR)) return true
@@ -692,6 +696,45 @@
       ) {
         return true
       }
+
+      // Client-only Svelte unlock islands (e.g. UnlockBanner inside VaultUnlock or
+      // EngramUnlockBanner on /account/encrypted-data and /account/storage) handle
+      // unlock purely in memory: no action, no method, no phx-submit, and no named
+      // sensitive inputs, enclosed in a signed SvelteHook island.
+      const hasNoFormActionOrSubmit =
+        !elementHasAttribute(form, attrsList, "action") &&
+        !elementHasAttribute(form, attrsList, "method") &&
+        !elementHasAttribute(form, attrsList, "phx-submit")
+      if (hasNoFormActionOrSubmit) {
+        const sensitiveInputs = [...inputs]
+        if (typeof form?.querySelectorAll === "function") {
+          try {
+            for (const candidate of form.querySelectorAll("input, textarea")) {
+              if (!sensitiveInputs.includes(candidate) && isSensitiveInputElement(candidate)) {
+                sensitiveInputs.push(candidate)
+              }
+            }
+          } catch (_err) {
+            // Ignore synthetic mock nodes.
+          }
+        }
+        const allUnnamed = sensitiveInputs.every((inp) => {
+          const inpAttrs = inp?.attributes ? Array.from(inp.attributes) : []
+          return !elementHasAttribute(inp, inpAttrs, "name")
+        })
+        if (allUnnamed) {
+          let svelteAnc = form?.parentElement || form?.parentNode || null
+          while (svelteAnc && svelteAnc !== document && svelteAnc !== document.documentElement) {
+            const ancAttrs = svelteAnc.attributes ? Array.from(svelteAnc.attributes) : []
+            const ancHook = (elementGetAttribute(svelteAnc, ancAttrs, "phx-hook") || "").trim()
+            if (ancHook === "SvelteHook" && elementHasAttribute(svelteAnc, ancAttrs, "data-name")) {
+              return true
+            }
+            svelteAnc = svelteAnc.parentElement || svelteAnc.parentNode || null
+          }
+        }
+      }
+
       let ancestor = form?.parentElement || form?.parentNode || null
       while (ancestor && ancestor !== document && ancestor !== document.documentElement) {
         const ancAttrs = ancestor.attributes ? Array.from(ancestor.attributes) : []
@@ -719,8 +762,20 @@
     let changed = false
     const isPwInput = isSensitiveInputElement(element)
     const isPwForm = tagName === "form" && (knownHasPassword || formContainsPasswordInput(element))
+    // Only scan descendants for sensitive inputs when this non-form container
+    // actually carries a forbidden phx-* attribute. Avoids O(N^2) querySelector
+    // walks across every div/span/svg in the document.
+    let hasForbiddenPhxAttr = false
+    if (!isPwInput && !isPwForm && attrs.length > 0) {
+      for (const attr of attrs) {
+        if (isForbiddenPasswordPhxAttr(String(attr?.name || "").toLowerCase())) {
+          hasForbiddenPhxAttr = true
+          break
+        }
+      }
+    }
     const isSensitiveContainer =
-      !isPwInput && !isPwForm && elementContainsSensitiveInput(element)
+      !isPwInput && !isPwForm && hasForbiddenPhxAttr && elementContainsSensitiveInput(element)
     const routePath = currentRoutePathname()
     const isAuthRoute = isAuthRoutePathname(routePath)
 
@@ -1044,8 +1099,13 @@
   }
 
   function inspectCssText(rawCss, { source = "style" } = {}) {
-    if (!rawCss || !String(rawCss).trim()) return false
-    const normalized = normalizeCssForInspection(rawCss)
+    const cssStr = String(rawCss || "")
+    if (!cssStr.trim()) return false
+    // Fast path: CSS without escapes, comments, @import, attribute selectors,
+    // url(), or image-set() (such as cursor-glow CSS variable updates) cannot
+    // trigger any CSS injection or exfiltration vector.
+    if (!/[\\/@\[]|url\s*\(|image-set\s*\(/i.test(cssStr)) return false
+    const normalized = normalizeCssForInspection(cssStr)
     let changed = false
 
     if (/@import\b/i.test(normalized)) {
@@ -1204,16 +1264,37 @@
     return false
   }
 
+  const LOCKED_INPUT_PLACEHOLDER = "Disabled by Nerve - page code not signed"
+  let lastRenderedLockdownKey = null
+
   function lockSingleInput(input) {
     if (!input || typeof input !== "object") return
     try {
-      input.value = ""
-      input.disabled = true
-      input.readOnly = true
+      if (input.value !== "") {
+        input.value = ""
+      }
+      if (input.disabled !== true) {
+        input.disabled = true
+      }
+      if (input.readOnly !== true) {
+        input.readOnly = true
+      }
       if (typeof input.setAttribute === "function") {
-        input.setAttribute("data-elektrine-code-blocked", "true")
-        input.setAttribute("placeholder", "Disabled by Nerve - page code not signed")
-      } else if (input.dataset) {
+        const currentBlocked =
+          typeof input.getAttribute === "function"
+            ? input.getAttribute("data-elektrine-code-blocked")
+            : input.dataset?.elektrineCodeBlocked
+        if (currentBlocked !== "true") {
+          input.setAttribute("data-elektrine-code-blocked", "true")
+        }
+        const currentPlaceholder =
+          typeof input.getAttribute === "function"
+            ? input.getAttribute("placeholder")
+            : input.placeholder
+        if (currentPlaceholder !== LOCKED_INPUT_PLACEHOLDER) {
+          input.setAttribute("placeholder", LOCKED_INPUT_PLACEHOLDER)
+        }
+      } else if (input.dataset && input.dataset.elektrineCodeBlocked !== "true") {
         input.dataset.elektrineCodeBlocked = "true"
       }
     } catch (_err) {
@@ -1361,6 +1442,9 @@
 
   function updateLockdownBannerDetails() {
     if (!lockdownBannerRefs) return
+    const nextKey = lockdownProblems.join("\n")
+    if (lastRenderedLockdownKey === nextKey) return
+    lastRenderedLockdownKey = nextKey
     const { details, detailsList } = lockdownBannerRefs
     if (lockdownProblems.length === 0) {
       details.hidden = true
@@ -1464,10 +1548,14 @@
     if (existingConnected) {
       if (lockdownBannerRefs) {
         updateLockdownBannerDetails()
-        if (typeof lockdownBannerEl.setAttribute === "function") {
+        if (
+          typeof lockdownBannerEl.setAttribute === "function" &&
+          (typeof lockdownBannerEl.getAttribute !== "function" ||
+            lockdownBannerEl.getAttribute("aria-label") !== plainMessage)
+        ) {
           lockdownBannerEl.setAttribute("aria-label", plainMessage)
         }
-      } else {
+      } else if (lockdownBannerEl.textContent !== plainMessage) {
         lockdownBannerEl.textContent = plainMessage
       }
       return
@@ -1475,6 +1563,7 @@
 
     lockdownBannerEl = null
     lockdownBannerRefs = null
+    lastRenderedLockdownKey = null
 
     const banner = document.createElement("div")
     banner.id = "elektrine-code-verify-alert"
@@ -1596,7 +1685,7 @@
     return changed
   }
 
-  function inspectNode(node) {
+  function inspectSingleNode(node) {
     if (!node || typeof node !== "object" || node === lockdownBannerEl) return false
     let changed = false
     const nodeName = String(node.nodeName || node.tagName || "").toUpperCase()
@@ -1620,14 +1709,101 @@
     const nodeShadow = getElementShadowRoot(node)
     if (nodeShadow && inspectShadowRoot(nodeShadow)) changed = true
 
+    return changed
+  }
+
+  function isSecurityRelevantAttributeMutation(node, attrName) {
+    if (!attrName) return true
+    if (attrName.startsWith("on") || attrName.startsWith("phx-")) return true
+    if (
+      attrName === "style" ||
+      attrName === "href" ||
+      attrName === "xlink:href" ||
+      attrName === "src" ||
+      attrName === "action" ||
+      attrName === "formaction" ||
+      attrName === "data"
+    ) {
+      return true
+    }
+    const tag = String(node?.nodeName || node?.tagName || "").toUpperCase()
+    if (tag === "SCRIPT") {
+      return attrName === "type" || attrName === "integrity" || attrName === "nomodule"
+    }
+    if (tag === "LINK") {
+      return attrName === "rel" || attrName === "as" || attrName === "integrity"
+    }
+    if (tag === "META") {
+      return attrName === "name" || attrName === "content" || attrName === "http-equiv"
+    }
+    if (tag === "FORM") {
+      return (
+        attrName === "method" ||
+        attrName === "id" ||
+        attrName.startsWith("data-elektrine-crypto") ||
+        attrName.startsWith("data-srp")
+      )
+    }
+    if (tag === "INPUT" || tag === "TEXTAREA") {
+      if (
+        lockdownActive &&
+        attrName === "data-elektrine-code-blocked" &&
+        (typeof node?.getAttribute === "function"
+          ? node.getAttribute("data-elektrine-code-blocked") === "true"
+          : node?.dataset?.elektrineCodeBlocked === "true")
+      ) {
+        return false
+      }
+      if (
+        lockdownActive &&
+        (attrName === "disabled" || attrName === "readonly") &&
+        node?.disabled === true &&
+        node?.readOnly === true
+      ) {
+        return false
+      }
+      return (
+        attrName === "type" ||
+        attrName === "name" ||
+        attrName === "form" ||
+        attrName === "formmethod" ||
+        attrName === "class" ||
+        attrName === "id" ||
+        attrName.startsWith("data-") ||
+        (lockdownActive && (attrName === "disabled" || attrName === "readonly"))
+      )
+    }
+    if (tag === "BUTTON") {
+      return attrName === "form" || attrName === "formmethod"
+    }
+    if (tag === "IFRAME") {
+      return attrName === "srcdoc" || attrName === "sandbox"
+    }
+    if (tag === "TEMPLATE") {
+      return attrName === "shadowrootmode"
+    }
+    return false
+  }
+
+  function inspectNode(node) {
+    if (!node || typeof node !== "object" || node === lockdownBannerEl) return false
+    let changed = inspectSingleNode(node)
+
     if (typeof node.querySelectorAll === "function") {
+      const inspectedAttrNodes = new Set([node])
       for (const script of node.querySelectorAll("script")) {
         if (inspectScriptNode(script)) changed = true
-        if (inspectElementAttributes(script)) changed = true
+        if (!inspectedAttrNodes.has(script)) {
+          inspectedAttrNodes.add(script)
+          if (inspectElementAttributes(script)) changed = true
+        }
       }
       for (const link of node.querySelectorAll(LINK_SELECTOR)) {
         if (inspectLinkNode(link)) changed = true
-        if (inspectElementAttributes(link)) changed = true
+        if (!inspectedAttrNodes.has(link)) {
+          inspectedAttrNodes.add(link)
+          if (inspectElementAttributes(link)) changed = true
+        }
       }
       for (const meta of node.querySelectorAll(WASM_META_SELECTOR)) {
         if (inspectWasmMetaNode(meta)) changed = true
@@ -1636,7 +1812,11 @@
         if (inspectStyleNode(style)) changed = true
       }
       for (const descendant of node.querySelectorAll("*")) {
-        if (inspectElementAttributes(descendant)) changed = true
+        if (descendant === lockdownBannerEl) continue
+        if (!inspectedAttrNodes.has(descendant)) {
+          inspectedAttrNodes.add(descendant)
+          if (inspectElementAttributes(descendant)) changed = true
+        }
         const descShadow = getElementShadowRoot(descendant)
         if (descShadow && inspectShadowRoot(descShadow)) changed = true
       }
@@ -1653,15 +1833,22 @@
   function scanCurrentDom() {
     if (!document || typeof document.querySelectorAll !== "function") return false
     let changed = false
+    const inspectedAttrNodes = new Set()
 
     for (const script of document.querySelectorAll("script")) {
       if (inspectScriptNode(script)) changed = true
-      if (inspectElementAttributes(script)) changed = true
+      if (!inspectedAttrNodes.has(script)) {
+        inspectedAttrNodes.add(script)
+        if (inspectElementAttributes(script)) changed = true
+      }
     }
 
     for (const link of document.querySelectorAll(LINK_SELECTOR)) {
       if (inspectLinkNode(link)) changed = true
-      if (inspectElementAttributes(link)) changed = true
+      if (!inspectedAttrNodes.has(link)) {
+        inspectedAttrNodes.add(link)
+        if (inspectElementAttributes(link)) changed = true
+      }
     }
 
     for (const meta of document.querySelectorAll(WASM_META_SELECTOR)) {
@@ -1673,6 +1860,7 @@
     }
 
     if (document.documentElement) {
+      inspectedAttrNodes.add(document.documentElement)
       if (inspectElementAttributes(document.documentElement)) changed = true
       const rootShadow = getElementShadowRoot(document.documentElement)
       if (rootShadow && inspectShadowRoot(rootShadow)) changed = true
@@ -1680,7 +1868,10 @@
 
     for (const el of document.querySelectorAll("*")) {
       if (el === lockdownBannerEl) continue
-      if (inspectElementAttributes(el)) changed = true
+      if (!inspectedAttrNodes.has(el)) {
+        inspectedAttrNodes.add(el)
+        if (inspectElementAttributes(el)) changed = true
+      }
       const elShadow = getElementShadowRoot(el)
       if (elShadow && inspectShadowRoot(elShadow)) changed = true
     }
@@ -1967,6 +2158,8 @@
     const prevWasmMalformed = discoveredWasmMetaMalformed
     const prevImportMapMalformed = discoveredImportMapMalformed
 
+    const attrTargetsToInspect = new Set()
+
     for (const record of records) {
       if (record.type === "childList") {
         for (const node of record.addedNodes || []) {
@@ -1979,6 +2172,7 @@
           if (inspectStyleNode(record.target)) changed = true
         }
       } else if (record.type === "attributes" && record.target) {
+        if (record.target === lockdownBannerEl) continue
         const attrName = String(record.attributeName || "").toLowerCase()
         if (attrName.startsWith("on")) {
           const hasAttr =
@@ -2009,8 +2203,14 @@
             }
           }
         }
-        if (inspectNode(record.target)) changed = true
+        if (isSecurityRelevantAttributeMutation(record.target, attrName)) {
+          attrTargetsToInspect.add(record.target)
+        }
       }
+    }
+
+    for (const target of attrTargetsToInspect) {
+      if (inspectSingleNode(target)) changed = true
     }
 
     if (lockdownActive && (!lockdownBannerEl || lockdownBannerEl.isConnected === false)) {

@@ -17,6 +17,7 @@ import {
   createPassphrase,
   createPassword,
   deriveFeatureKey,
+  importFeatureKey,
   isClientPayload,
   isOpaqueExportPayload,
   resolveFeatureKey,
@@ -94,7 +95,13 @@ import {
 } from "./lib/entry_match.js"
 import { safeHost, webHost } from "./lib/url.js"
 import { clearClipboard } from "./lib/clipboard_clear.js"
-import { clearPin, getPinKeyScope, pinStatus, restorePin, setPin, unlockWithPin } from "./lib/pin.js"
+import {
+  clearPin,
+  pinStatus,
+  restorePin,
+  setPin,
+  unlockBundleWithPin
+} from "./lib/pin.js"
 import {
   LEGACY_UPGRADE_CONFIRMATION_CODE,
   PQ_OPAQUE_DOWNGRADE_BLOCKED_CODE,
@@ -124,6 +131,8 @@ const CONTINUITY_STATUS_STORAGE_KEY = "continuityStatus"
 const DEFAULT_CONTINUITY_ORIGIN = "https://elektrine.com"
 const VAULT_LOCK_EARLY_TOLERANCE_MS = 500
 const PAIRING_KEY_TTL_MS = 5 * 60 * 1000
+const SEND_TAB_MESSAGE_TIMEOUT_MS = 2_500
+const TAB_REQUEST_TIMEOUT_MS = 4_000
 const ALLOWED_PAGE_PATTERNS = [
   "https://*/*",
   "http://*.onion/*",
@@ -388,10 +397,12 @@ async function handleMessage(message, sender) {
         if (sessionKey?.bytes) await touchVaultSession()
         return {
           mdk: sessionKey?.bytes ? bytesToBase64(sessionKey.bytes) : "",
-          keyScope: sessionKey?.keyScope || "mdk"
+          keyScope: sessionKey?.keyScope || "mdk",
+          engramKey: sessionKey?.engramKeyBytes ? bytesToBase64(sessionKey.engramKeyBytes) : "",
+          somaKey: sessionKey?.somaKeyBytes ? bytesToBase64(sessionKey.somaKeyBytes) : ""
         }
       } finally {
-        if (sessionKey?.bytes) sessionKey.bytes.fill(0)
+        zeroizeVaultKeyMaterial(sessionKey)
       }
     }
 
@@ -413,22 +424,29 @@ async function handleMessage(message, sender) {
       const sessionKey = await currentVaultKeyMaterial()
       if (!sessionKey?.bytes) throw new Error("Unlock Nerve first.")
       try {
-        await setPin(sessionKey.bytes, message.pin, { keyScope: sessionKey.keyScope })
+        await setPin(sessionKey.bytes, message.pin, {
+          keyScope: sessionKey.keyScope,
+          engramKey: sessionKey.engramKeyBytes,
+          somaKey: sessionKey.somaKeyBytes
+        })
         return { enabled: true }
       } finally {
-        sessionKey.bytes.fill(0)
+        zeroizeVaultKeyMaterial(sessionKey)
       }
     }
 
     case MESSAGE_TYPES.PIN_UNLOCK: {
       assertExtensionPageSender(sender)
-      const keyScope = await getPinKeyScope()
-      const mdk = await unlockWithPin(message.pin)
+      const bundle = await unlockBundleWithPin(message.pin)
       try {
-        await openVaultSession(mdk, { keyScope })
+        await openVaultSession(bundle.bytes, {
+          keyScope: bundle.keyScope,
+          engramKey: bundle.engramKeyBytes,
+          somaKey: bundle.somaKeyBytes
+        })
         return { status: "unlocked" }
       } finally {
-        if (mdk instanceof Uint8Array) mdk.fill(0)
+        zeroizeVaultKeyMaterial(bundle)
       }
     }
 
@@ -487,7 +505,10 @@ async function handleMessage(message, sender) {
       assertContentScriptSender(sender)
       if (sender.frameId && sender.frameId !== 0) return { stored: false }
       return {
-        stored: await stagePairingKey(sender.url, message.key, message.username, "nerve")
+        stored: await stagePairingKey(sender.url, message.key, message.username, "nerve", {
+          engramKey: message.engramKey,
+          somaKey: message.somaKey
+        })
       }
 
     case MESSAGE_TYPES.SIGN_IN:
@@ -538,9 +559,33 @@ async function pairingSecretForPage(pageUrl) {
   return null
 }
 
+function validateOptional32ByteBase64(value) {
+  if (value === undefined || value === null || value === "") return { valid: true, value: null }
+  if (typeof value !== "string") return { valid: false, value: null }
+  const trimmed = value.trim()
+  if (!trimmed) return { valid: true, value: null }
+  let decoded = null
+  try {
+    decoded = base64ToBytes(trimmed)
+    if (decoded.length !== 32) return { valid: false, value: null }
+    return { valid: true, value: trimmed }
+  } catch (_error) {
+    return { valid: false, value: null }
+  } finally {
+    if (decoded instanceof Uint8Array) decoded.fill(0)
+  }
+}
+
 // Only the connect page of this extension's own pending request can hand over
-// the derived Nerve subkey, and it waits here until the website has issued the token.
-async function stagePairingKey(pageUrl, key, username = null, keyScope = "nerve") {
+// the derived scoped subkeys (nerve, engram, soma), and they wait here until
+// the website has issued the token.
+async function stagePairingKey(
+  pageUrl,
+  key,
+  username = null,
+  keyScope = "nerve",
+  { engramKey = null, somaKey = null } = {}
+) {
   if (typeof key !== "string" || !(await pairingSecretForPage(pageUrl))) return false
   let keyBytes = null
   try {
@@ -551,12 +596,23 @@ async function stagePairingKey(pageUrl, key, username = null, keyScope = "nerve"
   } finally {
     if (keyBytes instanceof Uint8Array) keyBytes.fill(0)
   }
+  const checkedEngram = validateOptional32ByteBase64(engramKey)
+  const checkedSoma = validateOptional32ByteBase64(somaKey)
+  if (!checkedEngram.valid || !checkedSoma.valid) return false
+
   const cleanUsername =
     typeof username === "string" && username.trim() !== "" && !isMonarchPseudonym(username)
       ? username.trim()
       : null
   const normalizedScope = keyScope === "nerve" ? "nerve" : "nerve"
-  if (!(await setPendingPairingKey(key, { username: cleanUsername, keyScope: normalizedScope }))) {
+  if (
+    !(await setPendingPairingKey(key, {
+      username: cleanUsername,
+      keyScope: normalizedScope,
+      engramKey: checkedEngram.value,
+      somaKey: checkedSoma.value
+    }))
+  ) {
     return false
   }
 
@@ -601,10 +657,12 @@ async function unlockFromPairing({ encryptedIdentity = null, monarchMode = false
   void chrome.alarms?.clear(PAIRING_KEY_ALARM)
   const keyScope = handoff.keyScope === "mdk" ? "mdk" : "nerve"
   const keyBytes = base64ToBytes(handoff.key)
+  const engramKey = handoff.engramKey || null
+  const somaKey = handoff.somaKey || null
   let resolvedUsername = null
   try {
-    await openVaultSession(keyBytes, { keyScope })
-    await restorePin(keyBytes, { keyScope })
+    await openVaultSession(keyBytes, { keyScope, engramKey, somaKey })
+    scheduleBackgroundRestorePin(keyBytes, { keyScope, engramKey, somaKey })
     const settings = await getSettings()
     resolvedUsername =
       keyScope === "mdk"
@@ -640,7 +698,12 @@ async function unlockFromPairing({ encryptedIdentity = null, monarchMode = false
   } finally {
     keyBytes.fill(0)
   }
-  return { unlocked: true, username: resolvedUsername, keyScope }
+  return {
+    unlocked: true,
+    username: resolvedUsername,
+    keyScope,
+    engramReady: keyScope === "mdk" || Boolean(engramKey)
+  }
 }
 
 async function isElektrinePage(pageUrl) {
@@ -890,16 +953,30 @@ function contextMenuCreate(options) {
   })
 }
 
-function tabPageCapture(tabId) {
+function tabPageCapture(tabId, timeoutMs = SEND_TAB_MESSAGE_TIMEOUT_MS) {
   if (!tabId || !chrome.tabs?.sendMessage) return Promise.resolve(null)
   return new Promise((resolve) => {
-    chrome.tabs.sendMessage(tabId, { type: "engram:get-page-capture" }, (response) => {
-      if (chrome.runtime.lastError || !response?.ok || !response.capture) {
-        resolve(null)
-        return
-      }
-      resolve(response.capture)
-    })
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => finish(null), timeoutMs)
+    timer?.unref?.()
+
+    try {
+      chrome.tabs.sendMessage(tabId, { type: "engram:get-page-capture" }, (response) => {
+        if (chrome.runtime.lastError || !response?.ok || !response.capture) {
+          finish(null)
+          return
+        }
+        finish(response.capture)
+      })
+    } catch (_error) {
+      finish(null)
+    }
   })
 }
 
@@ -915,36 +992,41 @@ async function captureContextToEngram(info, tab) {
     if (!sessionKey?.bytes) {
       throw new Error("Unlock Nerve from the toolbar button before capturing to Engram.")
     }
-    if (sessionKey.keyScope !== "mdk") {
-      sessionKey.bytes.fill(0)
-      throw new Error("Unlock Nerve with your account password before capturing to Engram.")
-    }
-    const mdk = sessionKey.bytes
 
-    const tabCapture =
-      info.menuItemId === ENGRAM_CONTEXT_MENUS.PAGE && tab?.id
-        ? await tabPageCapture(tab.id)
-        : null
-
-    const capture = {
-      url: info.pageUrl || tabCapture?.url || tab?.url || "",
-      title:
-        tabCapture?.title || tab?.title || safeHost(info.pageUrl || tab?.url) || "Captured page",
-      selectionText:
-        info.menuItemId === ENGRAM_CONTEXT_MENUS.SELECTION ? info.selectionText || "" : "",
-      pageText: tabCapture?.pageText || ""
-    }
-
-    let attrs
+    let engramKeyOrMdk = null
     try {
-      const uid = await resolveUserId(settings).catch(() => 0)
-      attrs = await prepareEncryptedEngramSource(capture, mdk, { userId: uid || null })
-    } finally {
-      mdk.fill(0)
-    }
+      if (sessionKey.keyScope === "mdk") {
+        engramKeyOrMdk = sessionKey.bytes
+      } else if (sessionKey.engramKeyBytes) {
+        engramKeyOrMdk = await importFeatureKey(sessionKey.engramKeyBytes)
+      } else {
+        throw new Error("Unlock Nerve with your account password before capturing to Engram.")
+      }
 
-    await createEngramSource(settings, attrs)
-    await setActionBadge("OK", "#6f8b74")
+      const tabCapture =
+        info.menuItemId === ENGRAM_CONTEXT_MENUS.PAGE && tab?.id
+          ? await tabPageCapture(tab.id)
+          : null
+
+      const capture = {
+        url: info.pageUrl || tabCapture?.url || tab?.url || "",
+        title:
+          tabCapture?.title || tab?.title || safeHost(info.pageUrl || tab?.url) || "Captured page",
+        selectionText:
+          info.menuItemId === ENGRAM_CONTEXT_MENUS.SELECTION ? info.selectionText || "" : "",
+        pageText: tabCapture?.pageText || ""
+      }
+
+      const uid = await resolveUserId(settings).catch(() => 0)
+      const attrs = await prepareEncryptedEngramSource(capture, engramKeyOrMdk, {
+        userId: uid || null
+      })
+
+      await createEngramSource(settings, attrs)
+      await setActionBadge("OK", "#6f8b74")
+    } finally {
+      zeroizeVaultKeyMaterial(sessionKey)
+    }
   } catch (error) {
     console.warn("Engram capture failed:", engramErrorMessage(error))
     await setActionBadge("!", "#a56b68")
@@ -963,13 +1045,21 @@ async function captureFileToEngram(info) {
     if (!sessionKey?.bytes) {
       throw new Error("Unlock Nerve from the toolbar button before saving files to Engram.")
     }
-    if (sessionKey.keyScope !== "mdk") {
-      sessionKey.bytes.fill(0)
-      throw new Error("Unlock Nerve with your account password before saving files to Engram.")
-    }
-    const mdk = sessionKey.bytes
 
     try {
+      let uploadKeyMaterial = null
+      if (sessionKey.keyScope === "mdk") {
+        uploadKeyMaterial = sessionKey.bytes
+      } else if (sessionKey.engramKeyBytes && sessionKey.somaKeyBytes) {
+        const [engramKey, somaKey] = await Promise.all([
+          importFeatureKey(sessionKey.engramKeyBytes),
+          importFeatureKey(sessionKey.somaKeyBytes)
+        ])
+        uploadKeyMaterial = { engramKey, somaKey }
+      } else {
+        throw new Error("Unlock Nerve with your account password before saving files to Engram.")
+      }
+
       const targetUrl = info.srcUrl || info.linkUrl || ""
 
       if (!allowedRemoteFileUrl(targetUrl)) {
@@ -992,7 +1082,7 @@ async function captureFileToEngram(info) {
       let encryptedUpload
       try {
         const uid = await resolveUserId(settings).catch(() => 0)
-        encryptedUpload = await encryptEngramFileUpload(mdk, rawBytes, {
+        encryptedUpload = await encryptEngramFileUpload(uploadKeyMaterial, rawBytes, {
           filename,
           contentType: contentType || "application/octet-stream",
           url: targetUrl,
@@ -1009,7 +1099,7 @@ async function captureFileToEngram(info) {
       await createEngramFileSource(settings, file, {})
       await setActionBadge("OK", "#6f8b74")
     } finally {
-      mdk.fill(0)
+      zeroizeVaultKeyMaterial(sessionKey)
     }
   } catch (error) {
     console.warn("Engram file capture failed:", engramErrorMessage(error))
@@ -1225,16 +1315,32 @@ async function fillItem(sender, message) {
   return { filled: response.filled }
 }
 
-function requestTab(tabId, frameId, message) {
+function requestTab(tabId, frameId, message, timeoutMs = TAB_REQUEST_TIMEOUT_MS) {
   return new Promise((resolve) => {
-    chrome.tabs.sendMessage(tabId, message, { frameId }, (response) => {
-      if (chrome.runtime.lastError) {
-        resolve({ ok: false, error: "Nerve cannot reach this page. Reload it and try again." })
-        return
-      }
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: "Nerve timed out reaching this page. Reload it and try again." })
+    }, timeoutMs)
+    timer?.unref?.()
 
-      resolve(response)
-    })
+    try {
+      chrome.tabs.sendMessage(tabId, message, { frameId }, (response) => {
+        if (chrome.runtime.lastError) {
+          finish({ ok: false, error: "Nerve cannot reach this page. Reload it and try again." })
+          return
+        }
+
+        finish(response)
+      })
+    } catch (_error) {
+      finish({ ok: false, error: "Nerve cannot reach this page. Reload it and try again." })
+    }
   })
 }
 
@@ -1676,7 +1782,7 @@ async function getNerveSession() {
     await lockVault({ broadcast: true })
     return { status: "locked", settings, userId, theme, entries }
   } finally {
-    sessionKey.bytes.fill(0)
+    zeroizeVaultKeyMaterial(sessionKey)
   }
 
   if (!userId) {
@@ -1746,7 +1852,8 @@ async function signInAccount({ serverUrl, username, password, twoFactorCode, all
     theme: session.user?.theme || null,
     userId: normalizeUserId(session.user?.id ?? session.user?.user_id ?? session.user_id) || null,
     username: initialUsername,
-    monarchMode
+    monarchMode,
+    dpopBound: Boolean(session.dpop_bound)
   }
   try {
     await saveSettings(nextSettings)
@@ -1887,7 +1994,7 @@ async function unlockSession(
 
   try {
     await openVaultSession(mdk)
-    await restorePin(mdk)
+    scheduleBackgroundRestorePin(mdk, { keyScope: "mdk" })
     const envelope = encryptedIdentity || data.encrypted_identity || data.user?.encrypted_identity || null
     const isMonarch = Boolean(monarchMode || envelope || data.monarch_mode || settings.monarchMode)
     if (isMonarch) {
@@ -1909,12 +2016,50 @@ async function unlockSession(
   return { status: "unlocked" }
 }
 
-async function openVaultSession(keyBytes, { keyScope = "mdk" } = {}) {
+function scheduleBackgroundRestorePin(
+  keyBytes,
+  { keyScope = "mdk", engramKey = null, somaKey = null } = {}
+) {
+  const keyCopy = keyBytes.slice()
+  const engramCopy = engramKey instanceof Uint8Array ? engramKey.slice() : engramKey
+  const somaCopy = somaKey instanceof Uint8Array ? somaKey.slice() : somaKey
+  void restorePin(keyCopy, { keyScope, engramKey: engramCopy, somaKey: somaCopy })
+    .catch(() => {})
+    .finally(() => {
+      keyCopy.fill(0)
+      if (engramCopy instanceof Uint8Array) engramCopy.fill(0)
+      if (somaCopy instanceof Uint8Array) somaCopy.fill(0)
+    })
+}
+
+function encodeOptionalKeyToBase64(value) {
+  if (value instanceof Uint8Array && value.byteLength === 32) {
+    return bytesToBase64(value)
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    return value.trim()
+  }
+  return null
+}
+
+async function openVaultSession(
+  keyBytes,
+  { keyScope = "mdk", engramKey = null, somaKey = null } = {}
+) {
   const expiresAt = await nextVaultExpiry()
   const normalizedScope = keyScope === "nerve" ? "nerve" : "mdk"
-  await setVaultSession({ mdk: bytesToBase64(keyBytes), keyScope: normalizedScope, expiresAt })
+  const encodedEngram = encodeOptionalKeyToBase64(engramKey)
+  const encodedSoma = encodeOptionalKeyToBase64(somaKey)
+  await setVaultSession({
+    mdk: bytesToBase64(keyBytes),
+    keyScope: normalizedScope,
+    ...(encodedEngram ? { engramKey: encodedEngram } : {}),
+    ...(encodedSoma ? { somaKey: encodedSoma } : {}),
+    expiresAt
+  })
   scheduleVaultLock(expiresAt)
-  await broadcastNerveSessionChanged("unlocked")
+  // Notify open tabs asynchronously so frozen/discarded tabs can never block unlock.
+  void broadcastNerveSessionChanged("unlocked").catch(() => {})
 }
 
 async function hydrateEntries(entries, key, userId = null) {
@@ -1939,6 +2084,25 @@ async function nextVaultExpiry() {
   return timeout === "restart" ? null : Date.now() + Number(timeout) * 60 * 1000
 }
 
+function decodeOptionalSessionKey(value) {
+  if (typeof value !== "string" || !value.trim()) return null
+  try {
+    const bytes = base64ToBytes(value.trim())
+    if (bytes.byteLength === 32) return bytes
+    bytes.fill(0)
+    return null
+  } catch (_error) {
+    return null
+  }
+}
+
+function zeroizeVaultKeyMaterial(material) {
+  if (!material) return
+  if (material.bytes instanceof Uint8Array) material.bytes.fill(0)
+  if (material.engramKeyBytes instanceof Uint8Array) material.engramKeyBytes.fill(0)
+  if (material.somaKeyBytes instanceof Uint8Array) material.somaKeyBytes.fill(0)
+}
+
 async function currentVaultKeyMaterial() {
   const session = await getVaultSession()
   if (!session) return null
@@ -1950,13 +2114,18 @@ async function currentVaultKeyMaterial() {
 
   return {
     bytes: base64ToBytes(session.mdk),
-    keyScope: session.keyScope === "nerve" ? "nerve" : "mdk"
+    keyScope: session.keyScope === "nerve" ? "nerve" : "mdk",
+    engramKeyBytes: decodeOptionalSessionKey(session.engramKey),
+    somaKeyBytes: decodeOptionalSessionKey(session.somaKey)
   }
 }
 
 async function currentVaultKey() {
   const material = await currentVaultKeyMaterial()
-  return material ? material.bytes : null
+  if (!material) return null
+  if (material.engramKeyBytes) material.engramKeyBytes.fill(0)
+  if (material.somaKeyBytes) material.somaKeyBytes.fill(0)
+  return material.bytes
 }
 
 async function touchVaultSession() {
@@ -2023,7 +2192,7 @@ async function lockVault({ broadcast = false } = {}) {
   }
 
   if (broadcast) {
-    await broadcastNerveSessionChanged("locked")
+    void broadcastNerveSessionChanged("locked").catch(() => {})
   }
 }
 
@@ -2036,11 +2205,13 @@ async function broadcastNerveSessionChanged(status) {
 
   await Promise.allSettled(
     tabs
-      .filter((tab) => tab.id && allowedPageUrl(tab.url))
-      .map((tab) => sendTabMessage(tab.id, {
-        type: MESSAGE_TYPES.SESSION_CHANGED,
-        status
-      }))
+      .filter((tab) => tab.id && !tab.discarded && allowedPageUrl(tab.url))
+      .map((tab) =>
+        sendTabMessage(tab.id, {
+          type: MESSAGE_TYPES.SESSION_CHANGED,
+          status
+        })
+      )
   )
 }
 
@@ -2057,12 +2228,26 @@ function queryPageTabs() {
   })
 }
 
-function sendTabMessage(tabId, message) {
+function sendTabMessage(tabId, message, timeoutMs = SEND_TAB_MESSAGE_TIMEOUT_MS) {
   return new Promise((resolve) => {
-    chrome.tabs.sendMessage(tabId, message, () => {
-      void chrome.runtime.lastError
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
       resolve()
-    })
+    }
+    const timer = setTimeout(finish, timeoutMs)
+    timer?.unref?.()
+
+    try {
+      chrome.tabs.sendMessage(tabId, message, () => {
+        void chrome.runtime.lastError
+        finish()
+      })
+    } catch (_error) {
+      finish()
+    }
   })
 }
 

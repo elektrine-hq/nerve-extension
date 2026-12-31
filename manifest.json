@@ -1,8 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Elektrine Nerve",
-  "version": "0.1.0",
+  "version": "0.1.7",
   "description": "Autofill, save and use passkeys, capture pages, and manage Elektrine Nerve entries from the browser toolbar.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "permissions": [
     "storage",
     "tabs",
@@ -33,7 +39,13 @@
   },
   "action": {
     "default_title": "Elektrine Nerve",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
   },
   "options_page": "options.html",
   "commands": {

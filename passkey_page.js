@@ -7,7 +7,16 @@
 
   if (!credentials || typeof window.PublicKeyCredential !== "function") return
 
+  // Elektrine's own sign-in and vault unlock always use native browser WebAuthn
+  // synchronously inside the click gesture without passing through Nerve's relay.
+  const pageHost = String(window.location?.hostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, "")
+  if (pageHost === "elektrine.com" || pageHost === "www.elektrine.com") return
+
   const CHANNEL = "elektrine-nerve-passkey"
+  const BRIDGE_ACK_TIMEOUT_MS = 1500
   const nativeCreate = credentials.create.bind(credentials)
   const nativeGet = credentials.get.bind(credentials)
   const pending = new Map()
@@ -25,12 +34,23 @@
       return
     }
 
-    const resolve = pending.get(data.id)
+    const entry = pending.get(data.id)
+    if (!entry) return
 
-    if (resolve) {
-      pending.delete(data.id)
-      resolve(data.reply || { action: "fallback" })
+    if (data.kind === "ack") {
+      if (entry.ackTimer !== null && typeof clearTimeout === "function") {
+        clearTimeout(entry.ackTimer)
+        entry.ackTimer = null
+      }
+      return
     }
+
+    pending.delete(data.id)
+    if (entry.ackTimer !== null && typeof clearTimeout === "function") {
+      clearTimeout(entry.ackTimer)
+      entry.ackTimer = null
+    }
+    entry.resolve(data.reply || { action: "fallback" })
   })
 
   credentials.create = function create(options) {
@@ -76,12 +96,26 @@
     const id = randomId()
 
     return new Promise((resolve) => {
-      pending.set(id, resolve)
+      const entry = { resolve, ackTimer: null }
+      pending.set(id, entry)
+
+      if (typeof setTimeout === "function") {
+        entry.ackTimer = setTimeout(() => {
+          if (!pending.delete(id)) return
+          entry.ackTimer = null
+          resolve({ action: "fallback" })
+        }, BRIDGE_ACK_TIMEOUT_MS)
+        entry.ackTimer?.unref?.()
+      }
 
       signal?.addEventListener(
         "abort",
         () => {
           if (!pending.delete(id)) return
+          if (entry.ackTimer !== null && typeof clearTimeout === "function") {
+            clearTimeout(entry.ackTimer)
+            entry.ackTimer = null
+          }
           window.postMessage({ channel: CHANNEL, direction: "to-extension", kind: "abort", id }, window.location.origin)
           resolve({ action: "aborted" })
         },

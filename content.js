@@ -41,6 +41,7 @@
 
   const ui = {}
   let mutationObserver = null
+  let mutationFlushScheduled = false
 
   const NERVE_MARK_PATH =
     "M15.872 0V38.784L55.168 21.248V0H71.168V31.616L31.744 49.152H71.168V65.152H0V0H15.872Z"
@@ -315,10 +316,40 @@
 
     installHistoryListeners()
 
-    mutationObserver = new MutationObserver(() => {
-      refreshLoginBindings()
-      updateInlineUiPosition()
-      scheduleStagedFillCheck(180)
+    const scheduleMutationRefresh = () => {
+      if (mutationFlushScheduled) return
+      mutationFlushScheduled = true
+      const flush = () => {
+        mutationFlushScheduled = false
+        refreshLoginBindings()
+        updateInlineUiPosition()
+        scheduleStagedFillCheck(180)
+      }
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(flush)
+      } else {
+        window.setTimeout(flush, 32)
+      }
+    }
+
+    mutationObserver = new MutationObserver((records) => {
+      // Ignore pure text-only mutations or mutations inside our own shadow host.
+      let relevant = false
+      for (const record of records || []) {
+        if (record.target === ui.host) continue
+        if (record.addedNodes && record.addedNodes.length > 0) {
+          for (const node of record.addedNodes) {
+            if (node !== ui.host && node?.nodeType === 1) {
+              relevant = true
+              break
+            }
+          }
+        } else if (record.removedNodes && record.removedNodes.length > 0 && state.activeField) {
+          relevant = true
+        }
+        if (relevant) break
+      }
+      if (relevant) scheduleMutationRefresh()
     })
 
     mutationObserver.observe(document.documentElement, {

@@ -963,6 +963,82 @@ test("popup.js signInGate shows Monarch placeholder/help/inline-error and Captur
       { value: "102", text: "Work" }
     ]
   )
+
+  // 3) Scoped passkey session (keyScope: "nerve" + engramKey) encrypts & captures cleanly to Engram
+  const {
+    bytesToBase64,
+    decryptValue,
+    deriveFeatureKey,
+    deriveFeatureKeyBytes
+  } = await import("./lib/crypto.js")
+  const rawMdk = new Uint8Array(32).fill(9)
+  const [nerveSubkey, engramSubkey, somaSubkey] = await Promise.all([
+    deriveFeatureKeyBytes(rawMdk, "nerve"),
+    deriveFeatureKeyBytes(rawMdk, "engram"),
+    deriveFeatureKeyBytes(rawMdk, "soma")
+  ])
+  const scopedPrevSendMsg = globalThis.chrome.runtime.sendMessage
+  const scopedPrevFetch = globalThis.fetch
+  let popupCaptured = null
+  globalThis.chrome.runtime.sendMessage = (message, cb) => {
+    if (message.type === "nerve:get-vault-key") {
+      cb?.({
+        ok: true,
+        mdk: bytesToBase64(nerveSubkey),
+        keyScope: "nerve",
+        engramKey: bytesToBase64(engramSubkey),
+        somaKey: bytesToBase64(somaSubkey)
+      })
+      return
+    }
+    scopedPrevSendMsg(message, cb)
+  }
+  globalThis.chrome.tabs.sendMessage = (_tabId, _msg, cb) => {
+    cb?.({
+      ok: true,
+      capture: {
+        url: "https://article.example.org/post",
+        title: "Scoped Capture Article",
+        selectionText: "",
+        articleMarkdown: "Captured cleanly after passkey pairing."
+      }
+    })
+  }
+  globalThis.fetch = async (url, opts = {}) => {
+    if (new URL(url).pathname === "/api/ext/v1/engram/sources" && opts.method === "POST") {
+      popupCaptured = JSON.parse(opts.body).source
+      return { ok: true, status: 201, json: async () => ({ data: { source: { public_id: "src-1" } } }) }
+    }
+    return scopedPrevFetch(url, opts)
+  }
+
+  appEl.dispatchEvent({
+    type: "click",
+    target: { closest: () => ({ dataset: { action: "capture" }, disabled: false }) }
+  })
+  for (let i = 0; i < 40 && !popupCaptured; i += 1) {
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  assert.ok(popupCaptured?.encrypted_content, "Scoped passkey pairing should allow popup Engram capture")
+  const engramKey = await deriveFeatureKey(rawMdk, "engram")
+  const openedPopupClip = JSON.parse(
+    await decryptValue(popupCaptured.encrypted_content, engramKey, {
+      field: "content",
+      purpose: "engram",
+      rid: popupCaptured.rid,
+      uid: 42,
+      v: 3
+    })
+  )
+  assert.equal(openedPopupClip.title, "My Custom Title")
+
+  // 4) Locking shows the one-tap "Unlock with passkey on website" option on passwordGate
+  appEl.dispatchEvent({
+    type: "click",
+    target: { closest: () => ({ dataset: { action: "lock" }, disabled: false }) }
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.match(innerHtmlStore, /data-action="unlock-passkey"/)
 })
 
 test("content.js requires trusted ArrowDown + host integrity, enforces 300ms popover dwell, uses Top Layer popover, and raises z-index to 2147483647", async () => {

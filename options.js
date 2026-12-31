@@ -1,4 +1,11 @@
 import { listEntries, logoutWithAccount, normalizeServerUrl } from "./lib/api.js"
+import {
+  createDpopProof,
+  getCachedNonce,
+  isUseDpopNonceError,
+  rememberNonce,
+  wipeDpopKey
+} from "./lib/dpop.js"
 import { clearAccountKeyCache } from "./lib/crypto.js"
 import { clearPinState } from "./lib/pin.js"
 import {
@@ -52,13 +59,16 @@ async function init() {
   renderConnectionState()
 
   const params = new URLSearchParams(window.location.search)
-  if (params.get("connect") === "1") {
+  const autoConnect = params.get("connect") === "1"
+  const unlockReconnect = params.get("unlock") === "1"
+  if (autoConnect) {
     params.delete("connect")
+    params.delete("unlock")
     const qs = params.toString()
     const cleanUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`
     window.history?.replaceState?.(null, "", cleanUrl)
-    if (!hasStoredSession()) {
-      void handleConnect()
+    if (!hasStoredSession() || unlockReconnect) {
+      void handleConnect({ preserveExistingSession: unlockReconnect })
     }
   }
 }
@@ -154,25 +164,34 @@ function renderConnectionState() {
   refs.signOutButton.disabled = !signedIn
 }
 
-async function handleConnect() {
-  const serverUrl = currentServerUrl()
+async function handleConnect({ preserveExistingSession = false } = {}) {
+  const serverUrl = preserveExistingSession && state.settings.serverUrl
+    ? state.settings.serverUrl
+    : currentServerUrl()
 
   try {
     const normalizedServerUrl = normalizeServerUrl(serverUrl)
-    state.settings = {
-      serverUrl: normalizedServerUrl,
-      apiToken: "",
-      theme: null,
-      userId: null,
-      username: null,
-      monarchMode: false
+    if (!preserveExistingSession) {
+      state.settings = {
+        serverUrl: normalizedServerUrl,
+        apiToken: "",
+        theme: null,
+        userId: null,
+        username: null,
+        monarchMode: false
+      }
+      await saveSettings(state.settings)
+      applyTheme(state.settings)
     }
-    await saveSettings(state.settings)
-    applyTheme(state.settings)
     refs.serverUrl.value = normalizedServerUrl
 
     setBusy(refs.connectButton, true)
-    setStatus("Continue in the website tab to approve the extension.", "info")
+    setStatus(
+      preserveExistingSession
+        ? "Continue in the website tab to unlock Nerve with your passkey."
+        : "Continue in the website tab to approve the extension.",
+      "info"
+    )
 
     const callback = await launchPairingFlow(normalizedServerUrl, randomState())
 
@@ -182,7 +201,8 @@ async function handleConnect() {
       theme: callback.theme,
       userId: callback.userId || null,
       username: callback.monarchMode ? "Monarch" : callback.username || null,
-      monarchMode: Boolean(callback.monarchMode)
+      monarchMode: Boolean(callback.monarchMode),
+      dpopBound: Boolean(callback.dpopBound)
     }
     await saveSettings(state.settings)
     if (!state.settings.userId) {
@@ -202,7 +222,17 @@ async function handleConnect() {
       ) || "your account"
 
     renderConnectionState()
-    setStatus(`Connected as ${connectedAs}.`, "success")
+    if (unlockReply?.unlocked) {
+      setStatus(
+        `Connected and unlocked as ${connectedAs}. Nerve and Engram are ready to use.`,
+        "success"
+      )
+    } else {
+      setStatus(
+        `Connected as ${connectedAs}. Unlock Nerve from the toolbar button to access your vault.`,
+        "success"
+      )
+    }
   } catch (error) {
     setStatus(error.message, "error")
   } finally {
@@ -222,7 +252,8 @@ async function handleTest() {
     setBusy(refs.testButton, true)
     const settings = {
       serverUrl: normalizedServerUrl,
-      apiToken: state.settings.apiToken
+      apiToken: state.settings.apiToken,
+      dpopBound: Boolean(state.settings.dpopBound)
     }
     const data = await listEntries(settings)
 
@@ -277,6 +308,7 @@ async function handleSignOut() {
     await runtimeMessage({ type: MESSAGE_TYPES.PIN_CLEAR }).catch(() => {})
     await clearPinState().catch(() => {})
     await clearVaultCache()
+    await wipeDpopKey().catch(() => {})
 
     state.settings = {
       serverUrl: normalizedServerUrl,
@@ -284,7 +316,8 @@ async function handleSignOut() {
       theme: null,
       userId: null,
       username: null,
-      monarchMode: false
+      monarchMode: false,
+      dpopBound: false
     }
 
     await saveSettings(state.settings)
@@ -367,16 +400,36 @@ export async function pollPairingStatus(
     let response
     let payload
     try {
-      response = await fetch(statusUrl.toString(), {
-        headers: { Accept: "application/json", "X-Pairing-Secret": pairingSecret },
-        ...(controller ? { signal: controller.signal } : {})
-      })
+      const pollOnce = async (nonceToUse) => {
+        const headers = { Accept: "application/json", "X-Pairing-Secret": pairingSecret }
+        const proof = await createDpopProof({
+          method: "GET",
+          url: statusUrl.toString(),
+          nonce: nonceToUse
+        })
+        if (!proof) {
+          throw new Error("Could not generate DPoP proof for pairing.")
+        }
+        headers.DPoP = proof
+        const resp = await fetch(statusUrl.toString(), {
+          headers,
+          ...(controller ? { signal: controller.signal } : {})
+        })
+        const nextNonce = rememberNonce(serverUrl, resp)
+        const json = resp.status === 202 ? null : await resp.json().catch(() => null)
+        return { resp, json, nextNonce }
+      }
+
+      let attempt = await pollOnce(getCachedNonce(serverUrl))
+      if (attempt.nextNonce && isUseDpopNonceError(attempt.resp, attempt.json)) {
+        attempt = await pollOnce(attempt.nextNonce)
+      }
+      response = attempt.resp
+      payload = attempt.json
 
       if (response.status === 202) {
         continue
       }
-
-      payload = await response.json().catch(() => null)
     } catch (error) {
       if (error?.name === "AbortError" || controller?.signal?.aborted) {
         continue
@@ -402,6 +455,7 @@ export async function pollPairingStatus(
       )
       return {
         token: payload.token,
+        dpopBound: Boolean(payload.dpop_bound),
         username: sanitizeDisplayUsername(rawUsername, { monarchMode }),
         encryptedIdentity,
         monarchMode,

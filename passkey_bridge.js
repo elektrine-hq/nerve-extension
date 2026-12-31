@@ -34,6 +34,13 @@
   })
 
   async function handleRequest(data) {
+    // Acknowledge receipt immediately so passkey_page.js knows the bridge is active
+    // and will not fall back prematurely while an interactive Nerve prompt is open.
+    window.postMessage(
+      { channel: CHANNEL, direction: "to-page", id: data.id, kind: "ack" },
+      window.location.origin
+    )
+
     const reply = await send({
       type: "passkey:request",
       id: data.id,
@@ -56,14 +63,35 @@
     window.postMessage({ channel: CHANNEL, direction: "to-page", id, reply }, window.location.origin)
   }
 
-  async function send(message) {
-    try {
-      const response = await chrome.runtime.sendMessage(message)
-      return response?.ok ? response : { action: "fallback" }
-    } catch (_error) {
-      // The extension was reloaded or is unavailable; let the browser answer.
-      return { action: "fallback" }
-    }
+  function send(message) {
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (response) => {
+        if (settled) return
+        settled = true
+        resolve(response?.ok ? response : { action: "fallback" })
+      }
+      try {
+        // Dual callback + Promise handling for Firefox (callback-only chrome.*)
+        // and Chromium MV3 / Promise-based mocks.
+        const maybePromise = chrome.runtime.sendMessage(message, (response) => {
+          if (chrome?.runtime?.lastError) {
+            finish(null)
+            return
+          }
+          finish(response)
+        })
+        if (maybePromise && typeof maybePromise.then === "function") {
+          maybePromise.then(
+            (response) => finish(response),
+            () => finish(null)
+          )
+        }
+      } catch (_error) {
+        // The extension was reloaded or is unavailable; let the browser answer.
+        finish(null)
+      }
+    })
   }
 
   function offerPasskey(data, reply) {

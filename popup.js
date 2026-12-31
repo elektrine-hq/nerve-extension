@@ -14,6 +14,7 @@ import {
   DEFAULT_PASSPHRASE_OPTIONS,
   DEFAULT_PASSWORD_OPTIONS,
   deriveFeatureKey,
+  importFeatureKey,
   resolveFeatureKey
 } from "./lib/crypto.js"
 import { entryAllowedForPage } from "./lib/entry_match.js"
@@ -219,7 +220,9 @@ async function refresh({ sync = true } = {}) {
   }
 
   const cache = await cachedVault(state.settings).catch(() => null)
-  if (cache && state.status === "loading") await applyListing(cache.data, cache.syncedAt, true)
+  if (cache && (state.status === "loading" || state.status === "locked")) {
+    await applyListing(cache.data, cache.syncedAt, true)
+  }
   if (!sync && cache) return
 
   try {
@@ -577,6 +580,9 @@ function passwordGate(host) {
          ${state.busy ? "Unlocking…" : "Unlock"}
        </button>
      </form>
+     <button class="button secondary block" type="button" data-action="unlock-passkey" ${state.busy ? "disabled" : ""}>
+       ${icon("key")} Unlock with passkey on website
+     </button>
      <div class="gate-foot">
        ${state.prefs.pinReady ? `<button class="text-button" data-action="use-pin">Use PIN</button>` : ""}
        <button class="text-button" data-action="open-encryption">Forgot password?</button>
@@ -599,6 +605,9 @@ function pinGate(host) {
          ${state.busy ? "Unlocking…" : "Unlock"}
        </button>
      </form>
+     <button class="button secondary block" type="button" data-action="unlock-passkey" ${state.busy ? "disabled" : ""}>
+       ${icon("key")} Unlock with passkey on website
+     </button>
      <div class="gate-foot">
        <button class="text-button" data-action="use-password">Use account password</button>
      </div>`
@@ -1324,23 +1333,39 @@ function updateClipProjectOptions(projects) {
   select.disabled = wasDisabled
 }
 
+async function resolvePopupEngramKey(vaultKeyRes) {
+  const vaultKey = vaultKeyRes?.mdk || ""
+  const keyScope = vaultKeyRes?.keyScope === "nerve" ? "nerve" : "mdk"
+  if (!vaultKey) return null
+
+  if (keyScope === "mdk") {
+    const mdkBytes = base64ToBytes(vaultKey)
+    try {
+      return await deriveEngramKey(mdkBytes)
+    } finally {
+      mdkBytes.fill(0)
+    }
+  }
+
+  if (typeof vaultKeyRes?.engramKey === "string" && vaultKeyRes.engramKey.trim() !== "") {
+    const engramBytes = base64ToBytes(vaultKeyRes.engramKey.trim())
+    try {
+      return await importFeatureKey(engramBytes)
+    } finally {
+      engramBytes.fill(0)
+    }
+  }
+
+  return null
+}
+
 async function loadClipProjects() {
   state.clip.projectsLoaded = true
   try {
     const vaultKeyRes = await runtimeMessage({ type: MESSAGE_TYPES.GET_VAULT_KEY })
-    const vaultKey = vaultKeyRes.mdk || ""
-    const keyScope = vaultKeyRes.keyScope === "nerve" ? "nerve" : "mdk"
     const data = await listEngramProjects(state.settings)
     const raw = Array.isArray(data?.projects) ? data.projects : Array.isArray(data) ? data : []
-    let engramKey = null
-    if (vaultKey && keyScope === "mdk") {
-      const mdkBytes = base64ToBytes(vaultKey)
-      try {
-        engramKey = await deriveEngramKey(mdkBytes)
-      } finally {
-        mdkBytes.fill(0)
-      }
-    }
+    const engramKey = await resolvePopupEngramKey(vaultKeyRes)
     const uid = await resolveUserId(state.settings)
     const resolved = await Promise.all(
       raw.map(async (p) => {
@@ -1921,12 +1946,13 @@ async function runAction(action, target) {
         render()
         break
       case "open-import":
-        await chrome.tabs.create({ url: chrome.runtime.getURL("options.html#data") })
-        window.close()
+        openExtensionTab("options.html#data")
         break
       case "sign-in-passkey":
-        await chrome.tabs.create({ url: chrome.runtime.getURL("options.html?connect=1") })
-        window.close()
+        openExtensionTab("options.html?connect=1")
+        break
+      case "unlock-passkey":
+        openExtensionTab("options.html?connect=1&unlock=1")
         break
       case "open-options":
         chrome.runtime.openOptionsPage()
@@ -2083,6 +2109,10 @@ async function unlock(form) {
     await runtimeMessage({ type: MESSAGE_TYPES.UNLOCK_VAULT, passphrase: password })
     state.reveal = false
     state.usePassword = false
+    state.clip.projectsLoaded = false
+    state.settings = await getSettings()
+    applyTheme(state.settings)
+    void loadPrefs()
     await refresh()
   })
 }
@@ -2100,6 +2130,9 @@ async function pinUnlock(form) {
       state.prefs.pinReady = Boolean(status.enabled && status.available)
       throw error
     }
+    state.clip.projectsLoaded = false
+    state.settings = await getSettings()
+    applyTheme(state.settings)
     await refresh()
   })
 }
@@ -2147,6 +2180,8 @@ async function lock() {
   state.detail = null
   state.page = null
   state.health = null
+  state.clip.projects = []
+  state.clip.projectsLoaded = false
   state.tab = "vault"
   setStatus("locked")
 }
@@ -2170,7 +2205,8 @@ async function signOut(target) {
     theme: null,
     userId: null,
     username: null,
-    monarchMode: false
+    monarchMode: false,
+    dpopBound: false
   }
   await saveSettings(state.settings)
   applyTheme(state.settings)
@@ -2180,6 +2216,8 @@ async function signOut(target) {
   state.page = null
   state.prefs.pin = false
   state.prefs.pinReady = false
+  state.clip.projects = []
+  state.clip.projectsLoaded = false
   state.tab = "vault"
   setStatus("disconnected")
 }
@@ -2527,13 +2565,13 @@ async function capture() {
   try {
     const vaultKeyRes = await runtimeMessage({ type: MESSAGE_TYPES.GET_VAULT_KEY })
     const vaultKey = vaultKeyRes.mdk || ""
-    const keyScope = vaultKeyRes.keyScope === "nerve" ? "nerve" : "mdk"
     if (!vaultKey) {
       await lock()
       throw new Error("Unlock Nerve first before capturing to Engram.")
     }
-    if (keyScope !== "mdk") {
-      throw new Error("Unlock Nerve with your account password before capturing to Engram.")
+    const engramKey = await resolvePopupEngramKey(vaultKeyRes)
+    if (!engramKey) {
+      throw new Error("Reconnect Nerve or unlock with your account password before capturing to Engram.")
     }
     const page = await pageCapture(state.currentTab)
     const clipPayload = {
@@ -2545,13 +2583,6 @@ async function capture() {
       project_id: state.clip.projectId || null
     }
     const uid = await resolveUserId(state.settings).catch(() => 0)
-    const mdkBytes = base64ToBytes(vaultKey)
-    let engramKey
-    try {
-      engramKey = await deriveEngramKey(mdkBytes)
-    } finally {
-      mdkBytes.fill(0)
-    }
     const attrs = await prepareEncryptedEngramSource(clipPayload, engramKey, {
       userId: uid || null
     })
@@ -2740,8 +2771,28 @@ function capturableTab(tab) {
 
 function openUrl(url) {
   if (!webHost(url)) return
-  chrome.tabs.create({ url })
-  window.close()
+  createTabAndClose(url)
+}
+
+function openExtensionTab(path) {
+  createTabAndClose(chrome.runtime.getURL(path))
+}
+
+function createTabAndClose(url) {
+  let closed = false
+  const done = () => {
+    if (closed) return
+    closed = true
+    window.close()
+  }
+  try {
+    const maybePromise = chrome.tabs.create({ url }, done)
+    if (maybePromise && typeof maybePromise.then === "function") {
+      maybePromise.then(done, done)
+    }
+  } catch (_err) {
+    done()
+  }
 }
 
 function getActiveTab() {
@@ -2762,16 +2813,33 @@ function targetTabId() {
   return Number.isInteger(tabId) && tabId > 0 ? tabId : null
 }
 
-function sendTabMessage(tabId, message) {
+function sendTabMessage(tabId, message, timeoutMs = 4000) {
   return new Promise((resolve, reject) => {
-    chrome.tabs.sendMessage(tabId, message, (response) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error("Reload the page and try again."))
-        return
-      }
+    let settled = false
+    const done = (err, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve(value)
+    }
+    const timer = setTimeout(() => {
+      done(new Error("This page took too long to respond. Reload it and try again."))
+    }, timeoutMs)
+    timer?.unref?.()
 
-      resolve(response)
-    })
+    try {
+      chrome.tabs.sendMessage(tabId, message, (response) => {
+        if (chrome.runtime.lastError) {
+          done(new Error("Reload the page and try again."))
+          return
+        }
+
+        done(null, response)
+      })
+    } catch (_error) {
+      done(new Error("Reload the page and try again."))
+    }
   })
 }
 

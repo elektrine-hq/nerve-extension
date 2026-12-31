@@ -6,11 +6,12 @@
   const form = document.querySelector("form[data-nerve-pairing]")
   if (!form) return
 
-  const KEY_WAIT_MS = 2000
+  const KEY_WAIT_MS = 8000
   const CLICK_ARM_MS = 5000
 
-  // Asks the page for this browser's unlocked key, which it gives only after
-  // a real click on Connect. A locked page, or none answering, just connects.
+  // Asks the page for this browser's unlocked scoped keys (nerve, engram, soma),
+  // which it gives only after a real click on Connect. A locked page, or none
+  // answering, just connects.
   function requestVaultKey(done) {
     const id = crypto.randomUUID()
     let finished = false
@@ -33,6 +34,12 @@
         type: "nerve-pairing:vault-key",
         key: event.data.key,
         keyScope: "nerve",
+        ...(typeof event.data.engramKey === "string" && event.data.engramKey.trim() !== ""
+          ? { engramKey: event.data.engramKey.trim() }
+          : {}),
+        ...(typeof event.data.somaKey === "string" && event.data.somaKey.trim() !== ""
+          ? { somaKey: event.data.somaKey.trim() }
+          : {}),
         ...(typeof event.data.username === "string" && event.data.username.trim() !== ""
           ? { username: event.data.username.trim() }
           : {})

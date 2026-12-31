@@ -1742,9 +1742,9 @@ test("background guards official trailing-dot & subdomain origins, reschedules e
   resetState()
   scheduledAlarms.clear()
 
-  // 1) Official Elektrine trailing-dot and subdomain origins are recognized as Elektrine pages
+  // 1) Official Elektrine trailing-dot and app subdomain origins are recognized as Elektrine pages
   localValues.serverUrl = "https://elektrine.com"
-  for (const pageUrl of ["https://elektrine.com./login", "https://sub.elektrine.com/mail"]) {
+  for (const pageUrl of ["https://elektrine.com./login", "https://admin.elektrine.com/login", "https://mail.elektrine.com/mail"]) {
     const sender = { url: pageUrl, frameId: 0, tab: { id: 601, url: pageUrl } }
     const cvEnabled = await sendBgMessage({ type: "code-verify:enabled" }, sender)
     assert.equal(cvEnabled.enabled, true, `code-verify must be enabled for ${pageUrl}`)
@@ -1760,6 +1760,16 @@ test("background guards official trailing-dot & subdomain origins, reschedules e
       sender
     )
     assert.equal(recSub.recorded, false, `new-password save prompt must be suppressed on ${pageUrl}`)
+  }
+
+  // Companion non-app subdomains (Forgejo, NetBird, Status, user sites) must NOT be verified against Elektrine's app manifest
+  for (const pageUrl of ["https://git.elektrine.com/user/login", "https://netbird.elektrine.com/", "https://status.elektrine.com/"]) {
+    const sender = { url: pageUrl, frameId: 0, tab: { id: 602, url: pageUrl } }
+    const cvEnabled = await sendBgMessage({ type: "code-verify:enabled" }, sender)
+    assert.equal(cvEnabled.enabled, false, `code-verify must be skipped for companion service ${pageUrl}`)
+
+    const genPass = await sendBgMessage({ type: "nerve:generate-password" }, sender)
+    assert.equal(genPass.allowed, true, `password generator must be allowed on companion service ${pageUrl}`)
   }
 
   // 2) Early VAULT_LOCK_ALARM reschedules without decoding mdk; within 500ms tolerance locks vault
@@ -2905,4 +2915,341 @@ test("background continuity:check-failover on official origin rejects first-use 
   assert.equal(res.ok, true)
   assert.equal(res.status, "failed")
   assert.equal(res.reason, "pq_downgrade_detected")
+})
+
+test("scoped passkey pairing with engramKey and somaKey enables Engram capture, file capture, and PIN unlock without exposing raw MDK", async () => {
+  resetState()
+  const { deriveFeatureKeyBytes } = await import("./lib/crypto.js")
+  const mdk = crypto.getRandomValues(new Uint8Array(32))
+  const [nerveSubkey, engramSubkey, somaSubkey] = await Promise.all([
+    deriveFeatureKeyBytes(mdk, "nerve"),
+    deriveFeatureKeyBytes(mdk, "engram"),
+    deriveFeatureKeyBytes(mdk, "soma")
+  ])
+
+  const origin = "https://elektrine.example"
+  const pairingId = "d".repeat(32)
+  const pairingSecret = "e".repeat(64)
+  await setPendingPairing({ pairingId, pairingSecret, origin })
+
+  const connectSender = {
+    url: `${origin}/account/nerve/extension/connect?pairing_id=${pairingId}`,
+    tab: { id: 91, url: `${origin}/account/nerve/extension/connect?pairing_id=${pairingId}` },
+    frameId: 0
+  }
+
+  const stageReply = await sendBgMessage(
+    {
+      type: "nerve-pairing:vault-key",
+      key: bytesToBase64(nerveSubkey),
+      engramKey: bytesToBase64(engramSubkey),
+      somaKey: bytesToBase64(somaSubkey),
+      keyScope: "nerve",
+      username: "passkey_alice"
+    },
+    connectSender
+  )
+  assert.equal(stageReply.ok, true)
+  assert.equal(stageReply.stored, true)
+
+  localValues.serverUrl = origin
+  localValues.apiToken = "ekt_passkey_pat"
+  localValues.userId = 515
+
+  const unlockReply = await sendBgMessage({ type: "nerve:pairing-unlock" }, extSender)
+  assert.equal(unlockReply.ok, true)
+  assert.equal(unlockReply.unlocked, true)
+  assert.equal(unlockReply.keyScope, "nerve")
+  assert.equal(unlockReply.engramReady, true)
+  assert.notEqual(sessionValues.vaultSession?.mdk, bytesToBase64(mdk))
+  assert.equal(sessionValues.vaultSession?.engramKey, bytesToBase64(engramSubkey))
+  assert.equal(sessionValues.vaultSession?.somaKey, bytesToBase64(somaSubkey))
+
+  // GET_VAULT_KEY exposes scoped engramKey + somaKey for popup capture & project decryption.
+  const vaultKeyRes = await sendBgMessage({ type: "nerve:get-vault-key" }, extSender)
+  assert.equal(vaultKeyRes.ok, true)
+  assert.equal(vaultKeyRes.keyScope, "nerve")
+  assert.equal(vaultKeyRes.engramKey, bytesToBase64(engramSubkey))
+  assert.equal(vaultKeyRes.somaKey, bytesToBase64(somaSubkey))
+
+  // Context-menu Engram capture works with scoped engramKey (never raw MDK).
+  let capturedSource = null
+  let uploadedFile = null
+  globalThis.fetch = async (url, options = {}) => {
+    const parsed = new URL(url)
+    if (parsed.pathname === "/api/ext/v1/engram/sources" && options.method === "POST") {
+      if (options.body instanceof FormData) {
+        uploadedFile = options.body.get("source[file]")
+      } else {
+        capturedSource = JSON.parse(options.body).source
+      }
+      return { ok: true, status: 201, json: async () => ({ data: { source: { id: 9 } } }) }
+    }
+    if (parsed.href === "https://files.example.org/spec.txt") {
+      if (options.method === "HEAD") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-length": "12", "content-type": "text/plain" })
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-length": "12", "content-type": "text/plain" }),
+        arrayBuffer: async () => new TextEncoder().encode("hello engram").buffer
+      }
+    }
+    throw new Error(`Unexpected fetch: ${parsed.href}`)
+  }
+
+  listeners.onContextClicked(
+    {
+      menuItemId: "engram-capture-selection",
+      pageUrl: "https://docs.example.org/spec",
+      selectionText: "Passkey-paired Engram clip"
+    },
+    { id: 91, url: "https://docs.example.org/spec", title: "Spec Doc" }
+  )
+  for (let i = 0; i < 40 && !capturedSource; i += 1) {
+    await new Promise((r) => setTimeout(r, 5))
+  }
+  assert.ok(capturedSource?.encrypted_content)
+  const engramCryptoKey = await deriveFeatureKey(mdk, "engram")
+  const opened = JSON.parse(
+    await decryptValue(capturedSource.encrypted_content, engramCryptoKey, {
+      field: "content",
+      purpose: "engram",
+      rid: capturedSource.rid,
+      uid: 515,
+      v: 3
+    })
+  )
+  assert.equal(opened.body, "Passkey-paired Engram clip")
+
+  // File capture uses scoped engramKey + somaKey.
+  listeners.onContextClicked(
+    { menuItemId: "engram-capture-file", srcUrl: "https://files.example.org/spec.txt" },
+    { id: 91, url: "https://docs.example.org/spec", title: "Spec Doc" }
+  )
+  for (let i = 0; i < 40 && !uploadedFile; i += 1) {
+    await new Promise((r) => setTimeout(r, 5))
+  }
+  assert.ok(uploadedFile instanceof File)
+
+  // PIN lock + PIN unlock preserves engramKey and somaKey!
+  const pinSetRes = await sendBgMessage({ type: "nerve:pin-set", pin: "246810" }, extSender)
+  assert.equal(pinSetRes.ok, true)
+  await sendBgMessage({ type: "nerve:lock-vault" }, extSender)
+  assert.equal(sessionValues.vaultSession, undefined)
+
+  const pinUnlockRes = await sendBgMessage({ type: "nerve:pin-unlock", pin: "246810" }, extSender)
+  assert.equal(pinUnlockRes.ok, true)
+  const afterPinKey = await sendBgMessage({ type: "nerve:get-vault-key" }, extSender)
+  assert.equal(afterPinKey.keyScope, "nerve")
+  assert.equal(afterPinKey.engramKey, bytesToBase64(engramSubkey))
+  assert.equal(afterPinKey.somaKey, bytesToBase64(somaSubkey))
+})
+
+test("UNLOCK_VAULT does not hang when open tabs never answer chrome.tabs.sendMessage, and runtimeMessage times out cleanly", async () => {
+  resetState()
+  const { runtimeMessage } = await import("./lib/runtime.js")
+  const mdk = crypto.getRandomValues(new Uint8Array(32))
+  const salt = crypto.getRandomValues(new Uint8Array(16))
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const secretBytes = new TextEncoder().encode("unlock-pass-123")
+  const baseKey = await crypto.subtle.importKey("raw", secretBytes, { name: "PBKDF2" }, false, [
+    "deriveKey"
+  ])
+  const wrapKey = await crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  )
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, wrapKey, mdk))
+
+  localValues.serverUrl = "https://elektrine.example"
+  localValues.apiToken = "ekt_hang_test"
+  localValues.userId = 777
+
+  globalThis.fetch = async (url) => {
+    if (new URL(url).pathname === "/api/ext/v1/nerve/entries") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: {
+            user_id: 777,
+            master_configured: true,
+            encryption_enabled: true,
+            master_wrapped_dek: {
+              version: 2,
+              algorithm: "AES-GCM",
+              kdf: "PBKDF2-SHA256",
+              iterations: 100000,
+              salt: bytesToBase64(salt),
+              iv: bytesToBase64(iv),
+              ciphertext: bytesToBase64(ciphertext)
+            },
+            entries: []
+          }
+        })
+      }
+    }
+    throw new Error(`Unexpected fetch: ${url}`)
+  }
+
+  const prevQuery = globalThis.chrome.tabs.query
+  const prevSendTab = globalThis.chrome.tabs.sendMessage
+  const prevRuntimeSend = globalThis.chrome.runtime.sendMessage
+  let queriedTabIds = []
+  globalThis.chrome.tabs.query = (_q, cb) => {
+    cb?.([
+      { id: 10, url: "https://frozen.example/tab", discarded: false },
+      { id: 11, url: "https://discarded.example/tab", discarded: true }
+    ])
+  }
+  // Intentionally NEVER invoke cb to simulate a hung/BFCached tab!
+  globalThis.chrome.tabs.sendMessage = (tabId, _msg, _cb) => {
+    queriedTabIds.push(tabId)
+  }
+
+  try {
+    const t0 = Date.now()
+    const reply = await sendBgMessage(
+      { type: "nerve:unlock-vault", passphrase: "unlock-pass-123" },
+      extSender
+    )
+    const elapsed = Date.now() - t0
+    assert.equal(reply.ok, true)
+    assert.equal(reply.status, "unlocked")
+    assert.ok(elapsed < 1500, `UNLOCK_VAULT should not block on hung tabs (took ${elapsed}ms)`)
+    await new Promise((r) => setTimeout(r, 20))
+    assert.deepEqual(queriedTabIds, [10], "discarded tabs should be skipped during broadcast")
+
+    // runtimeMessage times out cleanly if background never calls sendResponse.
+    globalThis.chrome.runtime.sendMessage = (_msg, _cb) => {}
+    await assert.rejects(
+      () => runtimeMessage({ type: "nerve:unlock-vault" }, { timeoutMs: 25 }),
+      /timed out/i
+    )
+  } finally {
+    globalThis.chrome.tabs.query = prevQuery
+    globalThis.chrome.tabs.sendMessage = prevSendTab
+    globalThis.chrome.runtime.sendMessage = prevRuntimeSend
+  }
+})
+
+test("Firefox passkey_bridge callback sendMessage + passkey_page official-origin bypass and ack fallback", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { dirname, join } = await import("node:path")
+  const { fileURLToPath } = await import("node:url")
+  const vm = await import("node:vm")
+  const here = dirname(fileURLToPath(import.meta.url))
+
+  // 1) passkey_bridge.js works with Firefox callback-only chrome.runtime.sendMessage (returns undefined)
+  //    and immediately sends a bridge ack before awaiting the background response.
+  const bridgeSrc = readFileSync(join(here, "passkey_bridge.js"), "utf8")
+  let bridgeListener = null
+  const postedBack = []
+  const bridgeWindow = {
+    location: { origin: "https://site.example" },
+    addEventListener(type, fn) {
+      if (type === "message") bridgeListener = fn
+    },
+    postMessage(msg) {
+      postedBack.push(msg)
+    }
+  }
+  vm.runInNewContext(bridgeSrc, {
+    window: bridgeWindow,
+    document: { documentElement: { appendChild() {} }, createElement: () => ({}) },
+    chrome: {
+      runtime: {
+        lastError: null,
+        sendMessage(_msg, cb) {
+          setTimeout(() => cb({ ok: true, action: "cancel" }), 5)
+          // Firefox chrome.* returns undefined rather than a Promise
+          return undefined
+        }
+      }
+    }
+  })
+
+  bridgeListener({
+    source: bridgeWindow,
+    origin: "https://site.example",
+    data: { channel: "elektrine-nerve-passkey", direction: "to-extension", id: "ff-1", kind: "get", options: {} }
+  })
+  assert.equal(postedBack.length, 1)
+  assert.equal(postedBack[0].kind, "ack")
+  assert.equal(postedBack[0].id, "ff-1")
+
+  await new Promise((r) => setTimeout(r, 25))
+  assert.equal(postedBack.length, 2)
+  assert.deepEqual(postedBack[1].reply, { ok: true, action: "cancel" })
+
+  // 2) passkey_page.js does not wrap navigator.credentials on official elektrine.com origins
+  const pageSrc = readFileSync(join(here, "passkey_page.js"), "utf8")
+  const origGet = async () => "native-elektrine-get"
+  const origCreate = async () => "native-elektrine-create"
+  const elektrineCreds = { get: origGet, create: origCreate }
+  vm.runInNewContext(pageSrc, {
+    window: {
+      location: { origin: "https://elektrine.com", hostname: "elektrine.com" },
+      PublicKeyCredential: function PublicKeyCredential() {},
+      addEventListener() {},
+      postMessage() {}
+    },
+    navigator: { credentials: elektrineCreds },
+    crypto: globalThis.crypto,
+    btoa: globalThis.btoa,
+    atob: globalThis.atob,
+    DOMException: globalThis.DOMException,
+    Uint8Array,
+    ArrayBuffer,
+    Promise,
+    Map,
+    Object
+  })
+  assert.equal(elektrineCreds.get, origGet)
+  assert.equal(elektrineCreds.create, origCreate)
+
+  // 3) passkey_page.js falls back cleanly to native WebAuthn if no bridge ack arrives
+  const thirdPartyCreds = {
+    get: async () => "native-third-party-get",
+    create: async () => "native-third-party-create"
+  }
+  const scheduledTimers = []
+  vm.runInNewContext(pageSrc, {
+    window: {
+      location: { origin: "https://thirdparty.example", hostname: "thirdparty.example" },
+      PublicKeyCredential: function PublicKeyCredential() {},
+      addEventListener() {},
+      postMessage() {}
+    },
+    navigator: { credentials: thirdPartyCreds },
+    crypto: globalThis.crypto,
+    btoa: globalThis.btoa,
+    atob: globalThis.atob,
+    DOMException: globalThis.DOMException,
+    setTimeout(fn) {
+      scheduledTimers.push(fn)
+      return scheduledTimers.length
+    },
+    clearTimeout() {},
+    Uint8Array,
+    ArrayBuffer,
+    Promise,
+    Map,
+    Object
+  })
+  const fallbackPromise = thirdPartyCreds.get({
+    publicKey: { challenge: new Uint8Array([1, 2, 3]), rpId: "thirdparty.example" }
+  })
+  assert.equal(scheduledTimers.length, 1)
+  scheduledTimers[0]()
+  assert.equal(await fallbackPromise, "native-third-party-get")
 })
