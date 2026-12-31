@@ -915,6 +915,14 @@ test("popup.js signInGate shows Monarch placeholder/help/inline-error and Captur
   assert.match(innerHtmlStore, /<p class="feedback error" role="alert">Invalid two-factor code\.<\/p>/)
   assert.doesNotMatch(innerHtmlStore, /For Monarch accounts, enter your full username@domain\./)
 
+  const waitUntil = async (pred, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs
+    while (!pred()) {
+      if (Date.now() > deadline) break
+      await new Promise((r) => setTimeout(r, 10))
+    }
+  }
+
   // Retry 2FA with valid code preserves password, clears inline error, and transitions popup to "ready"
   appEl.dispatchEvent({
     type: "submit",
@@ -930,7 +938,14 @@ test("popup.js signInGate shows Monarch placeholder/help/inline-error and Captur
           : null
     }
   })
-  await new Promise((r) => setTimeout(r, 40))
+  await waitUntil(() => !/id="signInCode"/.test(innerHtmlStore) && /data-action="tab"/.test(innerHtmlStore))
+  // Wait for any trailing post-sign-in async renders to settle before capturing baseline renderCount.
+  let settledRenders = renderCount
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 15))
+    if (renderCount === settledRenders) break
+    settledRenders = renderCount
+  }
   assert.equal(signInAttempts.at(-1)?.username, "twofa_alice")
   assert.equal(signInAttempts.at(-1)?.password, "correct-pass")
   assert.equal(signInAttempts.at(-1)?.twoFactorCode, "123456")
@@ -950,7 +965,8 @@ test("popup.js signInGate shows Monarch placeholder/help/inline-error and Captur
     }
   })
 
-  await new Promise((r) => setTimeout(r, 40))
+  await waitUntil(() => clipSelectEl && clipSelectEl.children.length === 3)
+  await new Promise((r) => setTimeout(r, 20))
 
   // Full render() MUST NOT have been called again after loadClipProjects resolved!
   assert.equal(renderCount, rendersBeforeProjects)
