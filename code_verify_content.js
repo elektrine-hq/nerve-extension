@@ -572,6 +572,103 @@
     return false
   }
 
+  const ALLOWED_SRCDOC_SANDBOX_TOKENS = new Set([
+    "allow-popups",
+    "allow-popups-to-escape-sandbox"
+  ])
+
+  const SRCDOC_FORBIDDEN_ROUTE_PREFIXES = [
+    "/login",
+    "/register",
+    "/password",
+    "/account",
+    "/oauth",
+    "/confirm",
+    "/two_factor",
+    "/two-factor",
+    "/recovery"
+  ]
+
+  const SRCDOC_NAMED_ENTITIES = {
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'",
+    amp: "&",
+    tab: "\t",
+    newline: "\n",
+    equals: "=",
+    sol: "/",
+    colon: ":",
+    semi: ";",
+    nbsp: " "
+  }
+
+  function isSrcdocForbiddenRoutePathname(pathname) {
+    const p = String(pathname || "").trim().toLowerCase()
+    if (!p) return false
+    if (isAuthRoutePathname(p)) return true
+    return SRCDOC_FORBIDDEN_ROUTE_PREFIXES.some(
+      (prefix) => p === prefix || p.startsWith(`${prefix}/`)
+    )
+  }
+
+  function decodeSrcdocHtmlEntities(raw) {
+    let cur = String(raw || "").replace(/\u0000/g, "")
+    for (let pass = 0; pass < 2; pass += 1) {
+      const next = cur
+        .replace(/&#x([0-9a-fA-F]{1,6});?/gi, (_m, hex) => {
+          const cp = Number.parseInt(hex, 16)
+          if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return ""
+          try {
+            return String.fromCodePoint(cp)
+          } catch (_err) {
+            return ""
+          }
+        })
+        .replace(/&#([0-9]{1,7});?/g, (_m, dec) => {
+          const cp = Number.parseInt(dec, 10)
+          if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return ""
+          try {
+            return String.fromCodePoint(cp)
+          } catch (_err) {
+            return ""
+          }
+        })
+        .replace(/&([a-z]+);/gi, (match, name) => {
+          const mapped = SRCDOC_NAMED_ENTITIES[String(name).toLowerCase()]
+          return mapped !== undefined ? mapped : match
+        })
+        .replace(/\u0000/g, "")
+      if (next === cur) break
+      cur = next
+    }
+    return cur
+  }
+
+  function srcdocContainsForbiddenMarkup(rawSrcdoc) {
+    const raw = String(rawSrcdoc || "").replace(/\u0000/g, "")
+    if (!raw) return false
+    const decoded = decodeSrcdocHtmlEntities(raw)
+    const interactiveFormTagRe = /<\s*(?:form|input|button|textarea|select)(?=[\s/>]|$)/i
+    if (interactiveFormTagRe.test(raw) || interactiveFormTagRe.test(decoded)) {
+      return true
+    }
+    const metaTagRe = /<\s*meta\b(?:[^>]*>|$)/gi
+    for (const candidate of [raw, decoded]) {
+      for (const match of candidate.matchAll(metaTagRe)) {
+        const normMeta = decodeSrcdocHtmlEntities(match[0]).replace(/[\u0000-\u0020]+/g, " ")
+        if (
+          /\bhttp-equiv\s*=\s*(?:["']\s*refresh\b|refresh\b)/i.test(normMeta) ||
+          (/\bhttp-equiv\b/i.test(normMeta) && /\brefresh\b/i.test(normMeta))
+        ) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
   function isAuthRoutePathname(pathname) {
     const p = String(pathname || "")
     return (
@@ -1028,10 +1125,17 @@
           .toLowerCase()
           .split(/\s+/)
           .filter(Boolean)
+        const srcdocValue = String(
+          attr?.value ??
+            (typeof element.getAttribute === "function" ? element.getAttribute("srcdoc") : "") ??
+            ""
+        )
+        const routePath = currentRoutePathname()
         const strictlyIsolated =
           hasSandbox &&
-          !sandboxTokens.includes("allow-scripts") &&
-          !sandboxTokens.includes("allow-same-origin")
+          sandboxTokens.every((token) => ALLOWED_SRCDOC_SANDBOX_TOKENS.has(token)) &&
+          !isSrcdocForbiddenRoutePathname(routePath) &&
+          !srcdocContainsForbiddenMarkup(srcdocValue)
         if (!strictlyIsolated) {
           const key = "iframe[srcdoc]"
           if (!discoveredInlineHandlers.has(key)) {

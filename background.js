@@ -25,7 +25,7 @@ import {
   unwrapWithSecret
 } from "./lib/crypto.js"
 import { opaqueLoginFinish, opaqueLoginStart } from "./lib/opaque_client.js"
-import { createPasskeyFlow } from "./lib/passkey_flow.js"
+import { createPasskeyFlow, openPasskeys } from "./lib/passkey_flow.js"
 import {
   decryptMonarchIdentity,
   encryptEngramFileUpload,
@@ -110,7 +110,13 @@ import {
   resolvePinnedOpaquePqParams,
   signIn
 } from "./lib/sign_in.js"
-import { cachedVault, offlineError, vaultListing } from "./lib/cache.js"
+import {
+  cachedVault,
+  getCachedPasskeyCount,
+  offlineError,
+  setCachedPasskeyCount,
+  vaultListing
+} from "./lib/cache.js"
 
 const PENDING_SAVE_EXPIRY_MS = 5 * 60 * 1000
 const STAGED_FILL_EXPIRY_MS = 3 * 60 * 1000
@@ -202,7 +208,21 @@ const passkeys = createPasskeyFlow({
     const data = await listPasskeyEntries(session.settings)
     const entries = Array.isArray(data.entries) ? data.entries : []
     const uid = normalizeUserId(data.user_id ?? session.userId ?? session.settings?.userId)
-    return session.key ? hydrateEntries(entries, session.key, uid) : entries
+    if (!session.key) return entries
+    const hydrated = await hydrateEntries(entries, session.key, uid)
+    const count = await countDecryptedPasskeys(hydrated, session.key, uid)
+    await setCachedPasskeyCount(session.settings, count).catch(() => {})
+    return hydrated
+  },
+  hasSavedPasskeys: async (session) => {
+    const cachedCount = await getCachedPasskeyCount(session.settings).catch(() => null)
+    if (cachedCount !== null) return cachedCount > 0
+    const entries = Array.isArray(session.entries) ? session.entries : []
+    return entries.some((entry) => hasLegacyPasskeyEnvelope(entry))
+  },
+  onPasskeysChanged: async (session) => {
+    const current = (await getCachedPasskeyCount(session.settings).catch(() => 0)) || 0
+    await setCachedPasskeyCount(session.settings, Math.max(1, current)).catch(() => {})
   }
 })
 
@@ -1791,6 +1811,8 @@ async function getNerveSession() {
 
   await touchVaultSession()
   const hydratedEntries = await hydrateEntries(entries, key, userId)
+  const passkeyCount = await countDecryptedPasskeys(hydratedEntries, key, userId)
+  await setCachedPasskeyCount(settings, passkeyCount).catch(() => {})
 
   return {
     status: "ready",
@@ -2064,6 +2086,35 @@ async function openVaultSession(
 
 async function hydrateEntries(entries, key, userId = null) {
   return Promise.all(entries.map((entry) => hydrateEntryMetadata(entry, key, userId)))
+}
+
+function hasLegacyPasskeyEnvelope(entry) {
+  if (!entry?.encrypted_passkeys) return false
+  let payload = entry.encrypted_passkeys
+  if (typeof payload === "string") {
+    try {
+      payload = JSON.parse(payload)
+    } catch (_err) {
+      return false
+    }
+  }
+  return isClientPayload(payload) && (Number(payload.version) || 2) < 3
+}
+
+async function countDecryptedPasskeys(entries, key, userId = null) {
+  if (!Array.isArray(entries) || !entries.length || !key) return 0
+  const counts = await Promise.all(
+    entries.map(async (entry) => {
+      if (entry?.meta && entry.meta.has_passkey === false) return 0
+      if (entry?.meta && entry.meta.has_passkey === true) return 1
+      if (!entry?.encrypted_passkeys) return 0
+      const records = await openPasskeys(entry, key, {
+        userId: userId ?? entry.user_id ?? entry.uid
+      })
+      return records.length
+    })
+  )
+  return counts.reduce((sum, count) => sum + count, 0)
 }
 
 async function hydrateEntryMetadata(entry, key, userId = null) {

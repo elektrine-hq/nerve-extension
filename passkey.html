@@ -9,12 +9,17 @@
   </head>
   <body class="full-page">
     <main class="app-shell">
-      <section class="launcher">
-        <h1 id="title">Loading…</h1>
-        <p id="summary"></p>
+      <section class="hero">
+        <svg class="mark" viewBox="0 0 72 66" fill="currentColor" aria-hidden="true"><path d="M15.872 0V38.784L55.168 21.248V0H71.168V31.616L31.744 49.152H71.168V65.152H0V0H15.872Z"/></svg>
+        <div>
+          <h1 id="title">Loading…</h1>
+          <p id="summary"></p>
+        </div>
+      </section>
 
-        <div id="feedback" class="feedback hidden launcher-feedback" role="status" aria-live="polite"></div>
+      <div id="feedback" class="feedback hidden launcher-feedback" role="status" aria-live="polite"></div>
 
+      <section class="panel launcher">
         <form id="unlockForm" class="passkey-unlock hidden">
           <div class="field">
             <label for="passphrase">Account password</label>

@@ -672,6 +672,12 @@ html:not([data-theme="light"]) .topbar {
   box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--text) 6%, transparent);
 }
 
+@media (prefers-color-scheme: light) {
+  html:not([data-theme="dark"]) .topbar {
+    box-shadow: none;
+  }
+}
+
 .topbar h1 {
   margin: 0;
   overflow: hidden;
@@ -879,7 +885,7 @@ html:not([data-theme="light"]) .topbar {
   width: 32px;
   height: 32px;
   flex: none;
-  border-radius: 9999px;
+  border-radius: 0;
   background: var(--bg-muted);
   color: var(--text);
   font-size: 14px;
@@ -1318,6 +1324,18 @@ button.settings-row.danger {
   background: var(--bg-elevated);
 }
 
+html:not([data-theme="light"]) .panel,
+html:not([data-theme="light"]) .card {
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+@media (prefers-color-scheme: light) {
+  html:not([data-theme="dark"]) .panel,
+  html:not([data-theme="dark"]) .card {
+    box-shadow: none;
+  }
+}
+
 .panel h2 {
   margin: 0 0 4px;
   font-size: 17px;
@@ -1362,14 +1380,18 @@ button.settings-row.danger {
 }
 
 .passkey-unlock {
-  margin-top: 8px;
+  margin-top: 0;
 }
 
 .passkey-choices {
   display: grid;
-  margin-top: 14px;
+  margin-top: 0;
   border: 1px solid var(--line);
-  background: var(--bg-elevated);
+  background: var(--subtle);
+}
+
+.passkey-unlock:not(.hidden) + .passkey-choices:not(:empty) {
+  margin-top: 14px;
 }
 
 .passkey-choices:empty {
@@ -1530,8 +1552,16 @@ button.settings-row.danger {
 }
 
 .star {
+  display: inline-flex;
+  align-items: center;
   margin-right: 4px;
+  vertical-align: -2px;
   color: var(--warning);
+}
+
+.star .icon {
+  width: 13px;
+  height: 13px;
 }
 
 .icon-button.starred {

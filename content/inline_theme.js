@@ -206,7 +206,7 @@ globalThis.nerveContent.inlineStyles = `
     padding: 0;
     border: 0;
     /* Inside the page's own field, so it follows that field's corners. */
-    border-radius: var(--inline-radius, 4px);
+    border-radius: var(--inline-radius, 0px);
     background: var(--inline-bg, transparent);
     color: var(--inline-fg, var(--muted-strong));
     cursor: pointer;
@@ -344,7 +344,7 @@ globalThis.nerveContent.inlineStyles = `
     flex: none;
     width: 32px;
     height: 32px;
-    border-radius: 999px;
+    border-radius: 0;
     background: var(--bg-muted);
     color: var(--muted-strong);
     font-size: 14px;
@@ -504,7 +504,7 @@ globalThis.nerveContent.inlineStyles = `
     width: 36px;
     height: 36px;
     margin-bottom: 10px;
-    border-radius: 999px;
+    border-radius: 0;
     background: var(--bg-muted);
     color: var(--muted-strong);
   }

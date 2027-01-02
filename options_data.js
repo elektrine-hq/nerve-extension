@@ -1,7 +1,7 @@
 // Import from other password managers and export, on the settings page: a file
 // picker can't run in the toolbar popup, which closes when the dialog opens.
 import { exportBackup, listAllEntries } from "./lib/api.js"
-import { base64ToBytes, deriveFeatureKey } from "./lib/crypto.js"
+import { base64ToBytes, resolveFeatureKey } from "./lib/crypto.js"
 import { parseImport, toCsv } from "./lib/import.js"
 import { runtimeMessage } from "./lib/runtime.js"
 import { getSettings } from "./lib/storage.js"
@@ -135,8 +135,9 @@ async function session() {
   }
 
   const mdkBytes = base64ToBytes(reply.mdk)
+  const keyScope = reply.keyScope === "nerve" ? "nerve" : "mdk"
   try {
-    return { settings, key: await deriveFeatureKey(mdkBytes, "nerve") }
+    return { settings, key: await resolveFeatureKey(mdkBytes, "nerve", keyScope) }
   } finally {
     mdkBytes.fill(0)
   }

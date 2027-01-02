@@ -126,26 +126,70 @@
 
     shadow.innerHTML = `
       <style>
-        :host { all: initial; }
+        :host {
+          all: initial;
+          color-scheme: dark;
+          --bg: #0c0f14;
+          --surface: #131820;
+          --line: #222a35;
+          --text: #dce6f0;
+          --muted: #dce6f0b3;
+          --primary: #5ec8ff;
+          --on-primary: #03131f;
+          --accent: #ff6a24;
+          --shadow: 0 12px 32px -6px rgba(0, 0, 0, 0.5);
+        }
+        @media (prefers-color-scheme: light) {
+          :host {
+            color-scheme: light;
+            --bg: #f5f7fa;
+            --surface: #f5f7fa;
+            --line: #d8dfe8;
+            --text: #121821;
+            --muted: #121821b3;
+            --primary: #1f5f99;
+            --on-primary: #ffffff;
+            --accent: #b83d0a;
+            --shadow: 0 12px 32px -6px rgba(18, 24, 33, 0.18);
+          }
+        }
+        * { box-sizing: border-box; }
         .bar {
           position: fixed; top: 16px; right: 16px; z-index: 2147483647;
-          display: flex; align-items: center; gap: 10px; max-width: min(380px, calc(100vw - 32px));
-          padding: 10px 12px; border-radius: 10px; border: 1px solid #3a3f4b;
-          background: #1a1a1d; color: #e5e2e1; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
-          font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+          display: flex; align-items: center; gap: 10px; max-width: min(400px, calc(100vw - 32px));
+          padding: 10px 12px; border-radius: 0; border: 1px solid var(--line);
+          background: var(--surface); color: var(--text); box-shadow: var(--shadow);
+          font: 14px/1.45 "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          -webkit-font-smoothing: antialiased;
         }
+        .mark { width: 14px; height: 13px; flex: none; fill: currentColor; }
         p { margin: 0; flex: 1; min-width: 0; overflow-wrap: anywhere; }
         button {
-          font: inherit; border-radius: 8px; padding: 6px 10px; cursor: pointer;
-          border: 1px solid transparent;
+          font: inherit; font-size: 13px; font-weight: 500; border-radius: 0;
+          cursor: pointer; border: 1px solid transparent; white-space: nowrap;
+          transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
         }
-        .use { background: #5f87b8; color: #fff; }
-        .close { background: transparent; color: #e5e2e1b3; border-color: #3a3f4b; }
+        button:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+        .use {
+          height: 32px; padding: 0 12px;
+          background: color-mix(in srgb, var(--primary) 88%, var(--bg));
+          border-color: color-mix(in srgb, var(--primary) 88%, var(--bg));
+          color: var(--on-primary);
+        }
+        .use:hover { background: var(--primary); border-color: var(--primary); }
+        .close {
+          display: inline-flex; align-items: center; justify-content: center;
+          width: 28px; height: 28px; padding: 0; flex: none;
+          background: transparent; color: var(--muted); border-color: transparent;
+        }
+        .close:hover { background: color-mix(in srgb, var(--text) 8%, var(--surface)); color: var(--text); border-color: var(--line); }
+        .close svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
       </style>
       <div class="bar" role="dialog" aria-label="Elektrine passkey">
+        <svg class="mark" viewBox="0 0 72 66" aria-hidden="true"><path d="M15.872 0V38.784L55.168 21.248V0H71.168V31.616L31.744 49.152H71.168V65.152H0V0H15.872Z"/></svg>
         <p></p>
         <button class="use" type="button">Use passkey</button>
-        <button class="close" type="button" aria-label="Dismiss">✕</button>
+        <button class="close" type="button" aria-label="Dismiss"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6l12 12"/></svg></button>
       </div>
     `
     shadow.querySelector("p").textContent = `Sign in to ${rpId} with a passkey from Elektrine?`

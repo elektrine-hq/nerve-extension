@@ -1549,6 +1549,160 @@ test("code_verify_content.js allows strictly sandboxed scriptless iframe[srcdoc]
   assert.ok(sameOriginSandboxReport.inlineHandlers?.includes("iframe[srcdoc]"))
 })
 
+test("HIGH-08: code_verify_content.js enforces strict sandbox allowlist, auth-route block, and phishing form rejection on iframe[srcdoc]", async () => {
+  const contentScript = readFileSync(join(here, "code_verify_content.js"), "utf8")
+
+  async function runWithIframe(iframeAttrs, pathname = "/email/42") {
+    let enabledCb = null
+    let scheduled = null
+    const sent = []
+    let lockdownCalled = false
+
+    const attrsList = Object.entries(iframeAttrs).map(([name, value]) => ({ name, value }))
+    const iframeNode = {
+      nodeName: "IFRAME",
+      attributes: attrsList,
+      hasAttribute(name) {
+        return Object.prototype.hasOwnProperty.call(iframeAttrs, name)
+      },
+      getAttribute(name) {
+        return iframeAttrs[name] ?? null
+      }
+    }
+
+    const sandbox = {
+      location: { origin, pathname, href: `${origin}${pathname}` },
+      navigator: {},
+      crypto: globalThis.crypto,
+      TextEncoder,
+      URL,
+      performance: { getEntriesByType: () => [] },
+      document: {
+        documentElement: { nodeName: "HTML", attributes: [], appendChild() {} },
+        body: { appendChild() {} },
+        createElement() {
+          return {
+            style: {},
+            setAttribute() {},
+            appendChild() {},
+            addEventListener() {}
+          }
+        },
+        querySelectorAll(sel) {
+          if (sel === "*") return [iframeNode]
+          return []
+        },
+        querySelector: () => null,
+        addEventListener() {}
+      },
+      addEventListener() {},
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      setTimeout(fn) {
+        scheduled = fn
+        return 1
+      },
+      clearTimeout() {},
+      fetch: async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(0) }),
+      chrome: {
+        runtime: {
+          lastError: null,
+          sendMessage(msg, cb) {
+            if (msg.type === "code-verify:enabled") enabledCb = cb
+            else if (msg.type === "code-verify:report") {
+              sent.push(msg.report)
+              const hasViolation = Boolean(msg.report?.inlineHandlers?.length)
+              if (hasViolation) lockdownCalled = true
+              cb(
+                hasViolation
+                  ? { status: "failed", problems: ["inline handler or unsafe iframe[srcdoc]"] }
+                  : { status: "verified", problems: [] }
+              )
+            }
+          }
+        }
+      }
+    }
+
+    vm.runInNewContext(contentScript, sandbox)
+    enabledCb({ enabled: true })
+    await Promise.resolve()
+    await scheduled()
+    return { report: sent.at(-1), lockdownCalled }
+  }
+
+  // Legitimate mail viewer iframe on /email/ with strict allowlist passes
+  const mailOk = await runWithIframe(
+    {
+      sandbox: "allow-popups allow-popups-to-escape-sandbox",
+      srcdoc: "<article><h1>Receipt</h1><p>Hello world</p></article>"
+    },
+    "/email/123"
+  )
+  assert.equal(mailOk.report.inlineHandlers, undefined)
+  assert.equal(mailOk.lockdownCalled, false)
+
+  // Empty sandbox="" on /email/ with static HTML passes
+  const emptySandboxOk = await runWithIframe(
+    { sandbox: "", srcdoc: "<p>Static mail</p>" },
+    "/email/123"
+  )
+  assert.equal(emptySandboxOk.report.inlineHandlers, undefined)
+
+  // 1. sandbox="allow-forms" triggers lockdown
+  const allowForms = await runWithIframe(
+    { sandbox: "allow-forms", srcdoc: "<p>Click</p>" },
+    "/email/123"
+  )
+  assert.ok(allowForms.report.inlineHandlers?.includes("iframe[srcdoc]"))
+  assert.equal(allowForms.lockdownCalled, true)
+
+  // 2. sandbox="allow-top-navigation" and allow-top-navigation-by-user-activation trigger lockdown
+  for (const token of ["allow-top-navigation", "allow-top-navigation-by-user-activation", "allow-modals"]) {
+    const res = await runWithIframe({ sandbox: token, srcdoc: "<p>Nav</p>" }, "/email/123")
+    assert.ok(res.report.inlineHandlers?.includes("iframe[srcdoc]"), `expected ${token} blocked`)
+  }
+
+  // 3. Auth/account/recovery/oauth/confirm routes unconditionally reject iframe[srcdoc]
+  for (const authPath of [
+    "/login",
+    "/register",
+    "/password/reset",
+    "/account/security",
+    "/oauth/authorize",
+    "/confirm/token123"
+  ]) {
+    const res = await runWithIframe(
+      { sandbox: "allow-popups allow-popups-to-escape-sandbox", srcdoc: "<p>Benign</p>" },
+      authPath
+    )
+    assert.ok(res.report.inlineHandlers?.includes("iframe[srcdoc]"), `expected ${authPath} blocked`)
+  }
+
+  // 4. Interactive phishing form tags & meta refresh inside srcdoc trigger lockdown on /email/
+  for (const badSrcdoc of [
+    '<form action="https://evil.example/steal"><input type="password"></form>',
+    '<INPUT type="text" name="otp">',
+    '<button>Sign in</button>',
+    '<textarea name="seed"></textarea>',
+    '<select name="mfa"><option>1</option></select>',
+    '<meta http-equiv="refresh" content="0;url=https://evil.example">',
+    '<meta content="0;url=https://evil.example" http-equiv="&#114;efresh">',
+    '&#x3c;form action="https://evil.example">&#x3c;/form>'
+  ]) {
+    const res = await runWithIframe(
+      { sandbox: "allow-popups allow-popups-to-escape-sandbox", srcdoc: badSrcdoc },
+      "/email/123"
+    )
+    assert.ok(
+      res.report.inlineHandlers?.includes("iframe[srcdoc]"),
+      `expected forbidden srcdoc markup flagged: ${badSrcdoc}`
+    )
+  }
+})
+
 test("schedule() enforces hard max-wait deadline under continuous mutations and bypasses debounce on high-signal violations & load events", async () => {
   const contentScript = readFileSync(join(here, "code_verify_content.js"), "utf8")
   let enabledCb = null
@@ -3729,6 +3883,42 @@ test("verifyPage closes SW TOCTOU gap via browser-enforced <script type='importm
       `${workerInitiator} resource must remain unverifiable_service_worker even when in importMapIntegrity`
     )
     assert.deepEqual(workerRes.unverifiableResources, ["/assets/chunk-lazy.js"])
+  }
+
+  // 6) H07: Query-string or hash-fragment module URLs under an allowlisted SW MUST NOT
+  //    bypass import-map SRI because browsers match importmap integrity by exact full URL.
+  for (const bypassUrl of [
+    `${origin}/assets/chunk-lazy.js?v=evil`,
+    `${origin}/assets/chunk-lazy.js#bypass`
+  ]) {
+    const bypassRes = await verifyPage(
+      origin,
+      {
+        tags: [{ url: `${origin}/assets/app.js`, integrity: "sha384-APP" }],
+        inline: [],
+        resources: [
+          {
+            url: bypassUrl,
+            hash: "sha384-SW_CONTROLLED_REJECTED"
+          }
+        ],
+        wasmIntegrityMeta: { "/wasm/elektrine_wasm_bg.wasm": "sha384-WASM" },
+        importMapIntegrity: {
+          "/assets/app.js": "sha384-APP",
+          "/assets/chunk-lazy.js": "sha384-LAZY"
+        },
+        importMapIntegrityEnforced: true,
+        serviceWorkers: [`${origin}/sw.js`],
+        serviceWorkerControlled: true
+      },
+      { fetchImpl, ...server.verifyOpts }
+    )
+    assert.equal(
+      bypassRes.status,
+      "unverifiable_service_worker",
+      `${bypassUrl} must never bypass import-map SRI`
+    )
+    assert.deepEqual(bypassRes.unverifiableResources, ["/assets/chunk-lazy.js"])
   }
 })
 

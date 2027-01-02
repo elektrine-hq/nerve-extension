@@ -5,7 +5,8 @@ import {
   listEngramProjects,
   logoutWithAccount
 } from "./lib/api.js"
-import { cachedVault, clearVaultCache, offlineError, syncVault } from "./lib/cache.js"
+import { cachedVault, clearVaultCache, offlineError, setCachedPasskeyCount, syncVault } from "./lib/cache.js"
+import { openPasskeys } from "./lib/passkey_flow.js"
 import {
   base64ToBytes,
   clearAccountKeyCache,
@@ -92,7 +93,7 @@ const TABS = [
   { id: "capture", label: "Capture", icon: "capture" },
   { id: "settings", label: "Settings", icon: "settings" }
 ]
-const TYPE_ICONS = { login: "key", card: "card", identity: "user", note: "note" }
+const TYPE_ICONS = { login: "key", card: "card", identity: "identity", note: "note" }
 const TYPE_INFO = Object.fromEntries(
   Object.entries(ITEM_INFO).map(([type, info]) => [type, { ...info, icon: TYPE_ICONS[type] }])
 )
@@ -331,6 +332,17 @@ async function applyListing(data, syncedAt, preview) {
       }))
     )
   )
+  void Promise.all(
+    state.entries.map(async (entry) => {
+      if (entry?.meta && entry.meta.has_passkey === false) return 0
+      if (entry?.meta && entry.meta.has_passkey === true) return 1
+      if (!entry?.encrypted_passkeys) return 0
+      const records = await openPasskeys(entry, state.key, { userId: finalUid })
+      return records.length
+    })
+  )
+    .then((counts) => setCachedPasskeyCount(state.settings, counts.reduce((sum, n) => sum + n, 0)))
+    .catch(() => {})
   if (state.status === "ready" && !preview) {
     if (!state.page && state.tab === "vault") {
       const list = app.querySelector("#vaultList")
@@ -820,14 +832,14 @@ function entryRow(entry, fill) {
   } else if (entry.type === "card") {
     actions.push(iconAction("copy-card-number", entry.id, "Copy card number", "copy"))
   } else {
-    actions.push(`<svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>`)
+    actions.push(icon("chevron", "chevron"))
   }
 
   return `
     <li class="row" data-action="open-entry" data-id="${escapeHtml(entry.id)}" role="button" tabindex="0">
       ${avatar(entry)}
       <span class="row-main">
-        <span class="row-title">${entry.favorite ? `<span class="star" aria-label="Favorite">★</span>` : ""}${escapeHtml(entry.title)}</span>
+        <span class="row-title">${entry.favorite ? `<span class="star" aria-label="Favorite">${icon("starFilled", "icon")}</span>` : ""}${escapeHtml(entry.title)}</span>
         <span class="row-meta">${escapeHtml(itemSubtitle(entry))}</span>
       </span>
       <span class="row-actions">${actions.join("")}</span>
@@ -1865,11 +1877,26 @@ async function runAction(action, target) {
           })
         }
         break
-      case "toggle-reveal":
+      case "toggle-reveal": {
+        const gateInput =
+          target.closest?.(".input-group")?.querySelector("#signInPassword, #unlockPassword") ||
+          (state.status === "disconnected" || state.status === "locked"
+            ? app.querySelector("#signInPassword, #unlockPassword")
+            : null)
+        if (gateInput) {
+          state.reveal = !state.reveal
+          gateInput.type = state.reveal ? "text" : "password"
+          const label = state.reveal ? "Hide" : "Show"
+          target.title = label
+          target.setAttribute("aria-label", label)
+          target.innerHTML = icon(state.reveal ? "eyeOff" : "eye")
+          break
+        }
         syncDraft()
         state.reveal = !state.reveal
         render()
         break
+      }
       case "open-url":
         openUrl(target.dataset.url)
         break
